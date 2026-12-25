@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "cameras": [
+    {
+      "make": "SONY", "model": "DSLR-A100",
+      "canonical_make": "Sony", "canonical_model": "DSLR-A100",
+      "color_matrix": [9437, -2812, -774, -8405, 16215, 2291, -709, 596, 7181]
+    },
+    {
+      "make": "SONY", "model": "ILCE-7CR",
+      "canonical_make": "Sony", "canonical_model": "ILCE-7CR",
+      "color_matrix": [8200, -2976, -719, -4296, 12053, 2532, -429, 1282, 5774]
+    },
+    {
+      "make": "SONY", "model": "ILCE-7M2",
+      "canonical_make": "Sony", "canonical_model": "ILCE-7M2",
+      "color_matrix": [5271, -712, -347, -6153, 13653, 2763, -1601, 2366, 7242]
+    },
+    {
+      "make": "SONY", "model": "ILCE-7M3",
+      "canonical_make": "Sony", "canonical_model": "ILCE-7M3",
+      "color_matrix": [7374, -2389, -551, -5435, 13162, 2519, -1006, 1795, 6552]
+    },
+    {
+      "make": "SONY", "model": "ILCE-7M4",
+      "canonical_make": "Sony", "canonical_model": "ILCE-7M4",
+      "color_matrix": [7460, -2365, -588, -5687, 13442, 2474, -624, 1156, 6584]
+    },
+    {
+      "make": "SONY", "model": "ILCE-7RM5",
+      "canonical_make": "Sony", "canonical_model": "ILCE-7RM5",
+      "color_matrix": [8200, -2976, -719, -4296, 12053, 2532, -429, 1282, 5774]
+    }
+  ],
+  "exposures": [
+    {"canonical_make": "Sony", "model": "DSLR-A100", "ev": -0.4, "files": 1},
+    {"canonical_make": "Sony", "model": "ILCE-7CR", "ev": 0.35, "files": 9},
+    {"canonical_make": "Sony", "model": "ILCE-7M2", "ev": 0.3, "files": 2},
+    {"canonical_make": "Sony", "model": "ILCE-7M3", "ev": 0.3, "files": 3},
+    {"canonical_make": "Sony", "model": "ILCE-7M4", "ev": 0.25, "files": 5},
+    {"canonical_make": "Sony", "model": "ILCE-7RM5", "ev": 0.2, "files": 2}
+  ]
+}

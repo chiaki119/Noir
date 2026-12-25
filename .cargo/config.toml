@@ -1,0 +1,7 @@
+# A portable executable for machines without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# Compile only the independently sourced camera profiles shipped with Noir.
+[env]
+FLASHRAW_CAMERA_DB = { value = "assets/cameras.json", relative = true, force = true }

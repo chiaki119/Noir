@@ -1,0 +1,12 @@
+/target
+/dist
+/labs/
+/.vs/
+/.idea/
+/.env
+Thumbs.db
+Desktop.ini
+*.[Aa][Rr][Ww]
+*.[Dd][Nn][Gg]
+__pycache__/
+*.pyc
