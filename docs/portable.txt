@@ -1,0 +1,66 @@
+Noir  ·  Windows x64
+https://github.com/chiaki119/Noir
+
+Extract the archive and run Noir.exe. You can move the executable by itself.
+No setup, file association changes, or separate RAW codec are required.
+For an integrity check compare Get-FileHash .\Noir.exe -Algorithm SHA256
+in PowerShell with the Noir.exe line in the release's SHA256SUMS.txt.
+
+Drop a photo, press Ctrl+O or pass a path to Noir.exe. Hover at the bottom
+for controls or right-click for the menu. Drag the top strip to move the window.
+
+Wheel           Zoom at the pointer
+Left drag       Pan
+Double-click    Switch between fit and actual pixels
+0 / 1           Fit / actual pixels
+Left / Right    Previous / next in the folder
+Home / End      First / last in the folder
+F or F11        Full screen
+Esc             Leave full screen, then close
+I               File name, source, dimensions and zoom
+T               Black or white behind transparent pixels
+C / D           Camera JPEG / develop RAW
+F5              Reload the file and rescan the folder
+
+RAW development runs on the CPU. It starts in D mode on every launch. C and D
+apply to subsequent RAW photos in this window. A camera JPEG can be smaller
+than the sensor output or have a different look. Noir will not silently replace
+one with the other. See the README for supported cameras and compression modes.
+This build displays SDR sRGB. It does not modify your pictures.
+
+Noir is distributed under the MIT license. See LICENSE and THIRD-PARTY-NOTICES.txt.
+Both are embedded in the program. To read them in Command Prompt, run
+Noir.exe --licenses > notices.txt
+
+This product includes DNG technology under license by Adobe.
+
+────────────────────────────────────────────────────────────────────────
+
+Noir  ·  简体中文
+
+解压后运行 Noir.exe，也可以单独携带这个文件。无需安装，不会修改文件关联，
+无需另装 RAW 解码器。在 PowerShell 运行 Get-FileHash .\Noir.exe -Algorithm SHA256，
+将结果与发布页 SHA256SUMS.txt 中 Noir.exe 对应的值核对。
+
+拖入照片、按 Ctrl+O 或用文件路径启动。将指针移到窗口底部可显示工具栏，
+右击可打开菜单，拖动窗口顶部可移动窗口。
+
+滚轮            以指针为中心缩放
+按住左键拖动    平移图片
+双击            在适应窗口与原始比例之间切换
+0 / 1           适应窗口 / 原始比例
+← / →           同目录上一张 / 下一张
+Home / End      第一张 / 最后一张
+F 或 F11        全屏
+Esc             退出全屏，在窗口中按下则关闭
+I               文件名、图像来源、分辨率和缩放比例
+T               透明区域切换黑底或白底
+C / D           相机内嵌 JPEG / RAW 显影
+F5              重新加载并扫描目录
+
+每次启动默认使用 CPU 显影。用 C 或 D 切换后，同一窗口后续打开的 RAW 会沿用所选模式。
+相机 JPEG 可能尺寸更小，也可能保留不同的机内风格。两种模式不会自动互换。
+具体支持的机型和压缩方式见仓库的简体中文说明。本版面向 SDR sRGB，不修改照片。
+
+Noir 采用 MIT 许可。项目许可和第三方声明见 LICENSE 与 THIRD-PARTY-NOTICES.txt。
+两份文本也已内嵌，可在命令提示符运行 Noir.exe --licenses > notices.txt 导出。
