@@ -4,17 +4,31 @@ use crate::decode::Photo;
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HWND},
+        Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HWND, LPARAM, WPARAM},
         Graphics::{
             Direct2D::{Common::*, *},
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
         },
+        UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
     core::{Interface, Result},
 };
+
+pub const DEVICE_READY: u32 = WM_APP + 2;
+
+#[derive(Clone, Copy)]
+pub struct Image<'a> {
+    pub photo: &'a Photo,
+    pub id: u64,
+    pub rect: [f32; 4],
+    pub goal: [f32; 4],
+    // The immediately preceding generation, only for a same-photo refinement.
+    pub preview: Option<&'a Photo>,
+}
 
 pub struct Renderer {
     target: ID2D1HwndRenderTarget,
@@ -22,6 +36,10 @@ pub struct Renderer {
     gpu: Warmup,
     light_matte: bool,
     texture: Option<Texture>,
+    staged: Option<Texture>,
+    upgrade: Option<ID2D1HwndRenderTarget>,
+    spare: Option<Texture>,
+    scratch: [Vec<u8>; 2],
 }
 
 enum Warmup {
@@ -61,10 +79,12 @@ fn target(
 }
 
 impl Warmup {
-    // Prime device creation on an unbound DC, never touching the real HWND.
+    // Prime device creation on an unbound DC. Only a readiness notification
+    // goes to the window, with all resources owned by the channel.
     // No worker waits on the message pump and the UI never joins this thread.
-    fn start() -> Self {
+    fn start(hwnd: HWND) -> Self {
         let (tx, rx) = mpsc::channel();
+        let window = hwnd.0 as usize;
         let worker = thread::Builder::new()
             .name("d2d".into())
             .spawn(move || unsafe {
@@ -78,8 +98,9 @@ impl Warmup {
                     pixelFormat: BGRA,
                     ..Default::default()
                 };
-                if factory.CreateDCRenderTarget(&props).is_ok() {
-                    let _ = tx.send(factory);
+                if factory.CreateDCRenderTarget(&props).is_ok() && tx.send(factory).is_ok() {
+                    let _ =
+                        PostMessageW(Some(HWND(window as _)), DEVICE_READY, WPARAM(0), LPARAM(0));
                 }
             });
         if worker.is_ok() {
@@ -115,6 +136,10 @@ impl Renderer {
             gpu: if resume { Warmup::Done } else { Warmup::Cold },
             light_matte: false,
             texture: None,
+            staged: None,
+            upgrade: None,
+            spare: None,
+            scratch: Default::default(),
         })
     }
 
@@ -126,7 +151,21 @@ impl Renderer {
         matches!(self.gpu, Warmup::Done)
     }
 
-    fn accelerate(&mut self, size: D2D_SIZE_U) {
+    pub fn warm(&mut self) {
+        if matches!(self.gpu, Warmup::Cold) {
+            self.gpu = Warmup::start(unsafe { self.target.GetHwnd() });
+        }
+    }
+
+    pub fn preparing(&self) -> bool {
+        self.staged.is_some() || self.spare.as_ref().is_some_and(|t| !t.small_overview())
+    }
+
+    pub fn displaying(&self, id: u64) -> bool {
+        self.texture.as_ref().is_some_and(|t| t.id == id)
+    }
+
+    fn check_device(&mut self, size: D2D_SIZE_U) {
         let Warmup::Pending(rx) = &self.gpu else {
             return;
         };
@@ -141,18 +180,207 @@ impl Renderer {
         self.gpu = Warmup::Done;
         let hwnd = unsafe { self.target.GetHwnd() };
         if let Ok(rt) = target(&factory, D2D1_RENDER_TARGET_TYPE_HARDWARE, hwnd, size) {
-            self.texture = None; // Direct2D resources cannot cross devices.
+            self.staged = None;
+            self.upgrade = Some(rt);
+        }
+    }
+
+    fn switch_device(&mut self) {
+        if let Some(rt) = self.upgrade.take() {
+            self.spare = None;
+            self.texture = None;
             self.context = rt.cast().ok();
             self.target = rt;
         }
+    }
+
+    // An idle device notification does not invalidate the visible photo.
+    // Prepare the same level on the new device before asking for a paint.
+    pub fn stage_device(&mut self, photo: &Photo, id: u64, [width, height]: [u32; 2]) -> bool {
+        let Some(layer) = self.texture.as_ref().filter(|t| t.matches(id, photo)) else {
+            return false;
+        };
+        let level = layer.step;
+        self.check_device(D2D_SIZE_U { width, height });
+        let Some(device) = &self.upgrade else {
+            return false;
+        };
+        self.staged = Some(Texture::new(device, photo, id, level));
+        true
+    }
+
+    fn select(&mut self, image: Image<'_>, size: D2D_SIZE_U, moving: bool) -> Result<()> {
+        let Image {
+            photo,
+            id,
+            rect,
+            goal,
+            preview,
+        } = image;
+        let bytes = photo
+            .width
+            .checked_mul(photo.height)
+            .and_then(|n| n.checked_mul(4));
+        let Some(bytes) = bytes.filter(|&n| n != 0 && n as usize == photo.pixels.len()) else {
+            return Err(E_INVALIDARG.into());
+        };
+        let current = self.texture.as_ref().filter(|t| t.matches(id, photo));
+        let old = self.texture.as_ref().and_then(|t| {
+            preview.filter(|p| t.id.checked_add(1) == Some(id) && t.matches(t.id, p))
+        });
+        let previous = current.map(|t| t.step);
+        let scale = (goal[2] - goal[0]) / photo.width as f32;
+        let level = sample_step(bytes / 4, scale, previous);
+        if previous.is_none() {
+            self.spare = None;
+        }
+        self.check_device(size);
+
+        let replace = previous != Some(level) || self.upgrade.is_some();
+        if !replace {
+            // Reversing before a level change cancels the speculative work.
+            if let Some(cancelled) = self.staged.take() {
+                self.spare = Some(cancelled);
+            }
+        } else if (previous.is_none() && old.is_none())
+            || (!moving && self.staged.is_none() && old.is_none() && self.upgrade.is_none())
+        {
+            // A different file/source must never show tiles from the old one.
+            // Direct Fit/1:1 commands also keep their immediate response.
+            self.staged = None;
+            self.switch_device();
+            self.texture = Some(Texture::new(&self.target, photo, id, level));
+        } else {
+            let wanted = |t: &Texture| t.matches(id, photo) && t.step == level;
+            if !self.staged.as_ref().is_some_and(wanted) {
+                self.staged = if self.upgrade.is_none() && self.spare.as_ref().is_some_and(wanted) {
+                    self.spare.take()
+                } else {
+                    let device = self.upgrade.as_ref().unwrap_or(&self.target);
+                    Some(Texture::new(device, photo, id, level))
+                };
+            }
+            let staged = self.staged.as_ref().unwrap();
+            let visible_scale = (rect[2] - rect[0]) / staged.size.width as f32;
+            // Keep the sharper layer until the coarser pixels no longer
+            // need enlargement, or until we would stall on exposed edges.
+            // Never composite a partial layer, even over transparent images.
+            if staged.covers(size, rect)
+                && (!moving
+                    || visible_scale <= 1.
+                    || previous.is_none_or(|s| s >= level)
+                    || (visible_scale <= 1.5 && !self.texture.as_ref().unwrap().covers(size, rect)))
+            {
+                self.switch_device();
+                self.spare = self.texture.take().filter(|t| t.id == id);
+                self.texture = self.staged.take();
+            }
+        }
+
+        let shown = self.texture.as_mut().unwrap();
+        let source = if shown.id == id {
+            photo
+        } else {
+            old.ok_or(E_INVALIDARG)?
+        };
+        shown.trim(size, rect, goal);
+        shown.prepare(&self.target, source, size, rect, &mut self.scratch, None)
+    }
+
+    // Releasing a full layer can stall the driver just like creating one.
+    // Reuse a small complete level on reversal. Drain larger ones in slices,
+    // retaining the tile grid so even a partial level can be used again.
+    fn trim_spare(&mut self, deadline: Instant) {
+        if let Some(spare) = &mut self.spare
+            && !spare.small_overview()
+        {
+            let mut released = 0;
+            for tile in &mut spare.tiles {
+                if tile.bitmap.is_some() {
+                    tile.bitmap = None;
+                    released += 1;
+                    if released == 6 || Instant::now() >= deadline {
+                        return;
+                    }
+                }
+            }
+            self.spare = None;
+        }
+    }
+
+    pub fn fill_idle(
+        &mut self,
+        photo: &Photo,
+        id: u64,
+        [width, height]: [u32; 2],
+        rect: [f32; 4],
+        period: Duration,
+    ) -> Result<bool> {
+        let size = D2D_SIZE_U { width, height };
+        let deadline = Instant::now() + (period / 2).min(Duration::from_millis(5));
+        let Some(next) = self
+            .staged
+            .as_mut()
+            .filter(|t| t.matches(id, photo) && !t.covers(size, rect))
+        else {
+            self.trim_spare(deadline);
+            return Ok(self.staged.is_none() && self.preparing());
+        };
+        let device = self.upgrade.as_ref().unwrap_or(&self.target);
+        next.prepare(device, photo, size, rect, &mut self.scratch, Some(deadline))?;
+        Ok(true)
+    }
+
+    // Spend only a fraction of a frame on future tiles, after submitting
+    // the visible pose. Never synchronously drain the queue on mouse-up.
+    fn prepare_next(&mut self, image: Image<'_>, size: D2D_SIZE_U, period: Duration) -> Result<()> {
+        let Image {
+            photo, rect, goal, ..
+        } = image;
+        let budget = (period / 3).min(Duration::from_millis(5));
+        let deadline = Instant::now() + budget;
+        let smaller = goal[2] - goal[0] < rect[2] - rect[0];
+        if let Some(next) = &mut self.staged {
+            let device = self.upgrade.as_ref().unwrap_or(&self.target);
+            // Preload the larger field of view on zoom-out. On a long
+            // zoom-in, avoid uploading the whole sensor for a tiny crop.
+            let area = if smaller || (rect[2] - rect[0]) < next.size.width as f32 * 0.35 {
+                goal
+            } else {
+                rect
+            };
+            next.trim(size, area, area);
+            next.prepare(device, photo, size, area, &mut self.scratch, Some(deadline))?;
+        }
+        if smaller
+            && Instant::now() < deadline
+            && let Some(shown) = self.texture.as_mut().filter(|t| t.matches(image.id, photo))
+        {
+            // Fill the nearer ring first. During a fast zoom-out the final
+            // viewport can be many times wider than the current one.
+            let ahead = std::array::from_fn(|i| rect[i] + (goal[i] - rect[i]) * 0.35);
+            shown.prepare(
+                &self.target,
+                photo,
+                size,
+                ahead,
+                &mut self.scratch,
+                Some(deadline),
+            )?;
+        }
+        if Instant::now() < deadline {
+            self.trim_spare(deadline);
+        }
+        Ok(())
     }
 
     pub fn draw(
         &mut self,
         w: u32,
         h: u32,
-        image: Option<(&Photo, u64, [f32; 4])>,
+        image: Option<Image<'_>>,
         moving: bool,
+        period: Duration,
         overlay: impl FnOnce(&ID2D1HwndRenderTarget),
     ) -> Result<()> {
         if w == 0 || h == 0 {
@@ -162,43 +390,13 @@ impl Renderer {
             width: w,
             height: h,
         };
-        if let Some((photo, id, rect)) = image {
-            let Some(bytes) = photo
-                .width
-                .checked_mul(photo.height)
-                .and_then(|count| count.checked_mul(4))
-            else {
-                return Err(E_INVALIDARG.into());
-            };
-            if bytes == 0 || bytes as usize != photo.pixels.len() {
-                return Err(E_INVALIDARG.into());
-            }
-            let scale = (rect[2] - rect[0]) / photo.width as f32;
-            let previous = self
-                .texture
-                .as_ref()
-                .filter(|t| t.id == id && t.source == (photo.width, photo.height))
-                .map(|t| t.step);
-            let level = sample_step(bytes / 4, scale, previous);
-            let changed = previous != Some(level);
-
-            // Keep the GPU driver out of a single-photo cold launch. Never
-            // force a second downsample mid-gesture just to switch devices.
-            let next_large = changed && self.texture.is_some() && bytes > 8 * 1024 * 1024;
-            if matches!(self.gpu, Warmup::Cold) && (moving || next_large) {
-                self.gpu = Warmup::start();
-            }
-            if !moving || changed || level == 1 {
-                self.accelerate(size);
-            }
-            if changed {
-                self.texture = None;
-            }
-            self.texture
-                .get_or_insert_with(|| Texture::new(&self.target, photo, id, level))
-                .prepare(&self.target, photo, size, rect)?;
+        if let Some(frame) = image {
+            self.select(frame, size, moving)?;
         } else {
             self.texture = None;
+            self.staged = None;
+            self.spare = None;
+            self.upgrade = None;
         }
         // Finish every fallible upload before BeginDraw. EndDraw propagates
         // device loss to the caller, which discards this entire renderer.
@@ -211,7 +409,7 @@ impl Renderer {
                 a: 1.,
                 ..Default::default()
             }));
-            if let (Some(texture), Some((_, _, rect))) = (&self.texture, image) {
+            if let (Some(texture), Some(Image { rect, .. })) = (&self.texture, image) {
                 if self.light_matte {
                     let [left, top, right, bottom] = rect;
                     self.target.PushAxisAlignedClip(
@@ -231,11 +429,15 @@ impl Renderer {
                     }));
                     self.target.PopAxisAlignedClip();
                 }
-                texture.paint(&self.target, self.context.as_ref(), rect, moving);
+                texture.paint(&self.target, self.context.as_ref(), size, rect, moving);
             }
             overlay(&self.target);
-            self.target.EndDraw(None, None)
+            self.target.EndDraw(None, None)?;
         }
+        if let Some(frame) = image {
+            self.prepare_next(frame, size, period)?;
+        }
+        Ok(())
     }
 }
 
@@ -255,8 +457,7 @@ fn sample_step(area: u32, scale: f32, previous: Option<u32>) -> u32 {
     step
 }
 
-// Exact 2x2 average on premultiplied pixels. Replicate odd edges. Keeping only
-// the chosen resolution avoids a full mip pyramid per decoded photograph.
+// Exact 2x2 average on premultiplied pixels. Replicate odd edges.
 fn half(
     input: &[u8],
     width: usize,
@@ -325,11 +526,12 @@ impl Texture {
     fn new(target: &ID2D1HwndRenderTarget, photo: &Photo, id: u64, step: u32) -> Self {
         let (width, height) = (photo.width.div_ceil(step), photo.height.div_ceil(step));
         let limit = unsafe { target.GetMaximumBitmapSize() };
-        let tile_size = if width.max(height) <= limit && photo.width * photo.height <= 12_000_000 {
+        let tile_size = if width.max(height) <= limit && photo.width * photo.height <= 2_100_000 {
             width.max(height)
         } else {
-            // Bound working storage at each level, even for a 100 MP source.
-            limit.min((2048 / step).max(512)).saturating_sub(8).max(1)
+            // The indivisible unit of a staged upload is about 1 MP of
+            // source data, including the CPU downsample for coarse levels.
+            limit.min((1024 / step).max(128)).saturating_sub(8).max(1)
         };
         let mut tiles = Vec::new();
         for top in (0..height).step_by(tile_size as usize) {
@@ -363,24 +565,70 @@ impl Texture {
         }
     }
 
+    fn matches(&self, id: u64, photo: &Photo) -> bool {
+        self.id == id && self.source == (photo.width, photo.height)
+    }
+
+    // Keep at most one complete, inexpensive overview for a reversal. It
+    // must fit the cap including filter padding, even with very thin tiles.
+    fn small_overview(&self) -> bool {
+        let mut bytes = 0;
+        self.tiles.iter().all(|t| {
+            let r = t.padded;
+            bytes += (r.right - r.left) * (r.bottom - r.top) * 4;
+            t.bitmap.is_some() && bytes <= 64 * 1024 * 1024
+        })
+    }
+
+    fn covers(&self, viewport: D2D_SIZE_U, rect: [f32; 4]) -> bool {
+        self.tiles
+            .iter()
+            .all(|t| t.bitmap.is_some() || !t.visible(self.size, viewport, rect))
+    }
+
+    fn trim(&mut self, viewport: D2D_SIZE_U, rect: [f32; 4], goal: [f32; 4]) {
+        if !self.small_overview() {
+            // A small pan can repeatedly cross the same tile edge. Keep
+            // recently visible neighbors without uploading anything extra.
+            let mut reserve = 16 * 1024 * 1024;
+            for tile in &mut self.tiles {
+                if tile.bitmap.is_some()
+                    && !tile.visible(self.size, viewport, rect)
+                    && !tile.visible(self.size, viewport, goal)
+                {
+                    let p = tile.padded;
+                    let bytes = (p.right - p.left) * (p.bottom - p.top) * 4;
+                    let area = project(self.size, rect, tile.core);
+                    if bytes <= reserve
+                        && area.right > -32.
+                        && area.bottom > -32.
+                        && area.left < viewport.width as f32 + 32.
+                        && area.top < viewport.height as f32 + 32.
+                    {
+                        reserve -= bytes;
+                        continue;
+                    }
+                    tile.bitmap = None;
+                }
+            }
+        }
+    }
+
     fn prepare(
         &mut self,
         target: &ID2D1HwndRenderTarget,
         photo: &Photo,
         viewport: D2D_SIZE_U,
         rect: [f32; 4],
+        scratch: &mut [Vec<u8>; 2],
+        deadline: Option<Instant>,
     ) -> Result<()> {
-        let mut scratch = [Vec::new(), Vec::new()];
         for tile in &mut self.tiles {
-            let area = project(self.size, rect, tile.core);
-            if area.right <= 0.
-                || area.bottom <= 0.
-                || area.left >= viewport.width as f32
-                || area.top >= viewport.height as f32
-            {
-                tile.bitmap = None;
-            } else if tile.bitmap.is_none() {
-                tile.upload(target, photo, self.step, &mut scratch)?;
+            if tile.bitmap.is_none() && tile.visible(self.size, viewport, rect) {
+                tile.upload(target, photo, self.step, scratch)?;
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    break;
+                }
             }
         }
         Ok(())
@@ -390,6 +638,7 @@ impl Texture {
         &self,
         rt: &ID2D1HwndRenderTarget,
         context: Option<&ID2D1DeviceContext>,
+        viewport: D2D_SIZE_U,
         rect: [f32; 4],
         moving: bool,
     ) {
@@ -400,6 +649,9 @@ impl Texture {
             && rect[1].fract() == 0.;
         for tile in &self.tiles {
             let Some(bitmap) = &tile.bitmap else { continue };
+            if !tile.visible(self.size, viewport, rect) {
+                continue;
+            }
             let dest = project(self.size, rect, tile.padded);
             let clip = project(self.size, rect, tile.core);
             // Duplicate border texels for filtering, but paint each output
@@ -454,6 +706,14 @@ fn project(size: D2D_SIZE_U, rect: [f32; 4], area: D2D_RECT_U) -> D2D_RECT_F {
 }
 
 impl Tile {
+    fn visible(&self, size: D2D_SIZE_U, viewport: D2D_SIZE_U, rect: [f32; 4]) -> bool {
+        let area = project(size, rect, self.core);
+        area.right > 0.
+            && area.bottom > 0.
+            && area.left < viewport.width as f32
+            && area.top < viewport.height as f32
+    }
+
     fn upload(
         &mut self,
         target: &ID2D1HwndRenderTarget,
@@ -514,6 +774,28 @@ mod tests {
         Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP},
         core::w,
     };
+
+    fn image(photo: &Photo, id: u64, rect: [f32; 4]) -> Image<'_> {
+        Image {
+            photo,
+            id,
+            rect,
+            goal: rect,
+            preview: None,
+        }
+    }
+
+    const PERIOD: Duration = Duration::from_micros(4167);
+
+    fn solid(width: u32, height: u32, value: u8) -> Photo {
+        Photo {
+            source: crate::decode::Source::Raster,
+            width,
+            height,
+            pixels: vec![value; (width * height * 4) as usize],
+            original: (width, height),
+        }
+    }
 
     #[test]
     fn mip_handles_subrect_stride_odd_edges_and_premultiplication() {
@@ -616,22 +898,97 @@ mod tests {
         };
         for light in [false, true, false] {
             renderer.set_matte(light);
-            renderer.draw(128, 96, Some((&photo, 1, [8., 8., 11., 9.])), false, |rt| {
-                assert_eq!(bgr(rt, 7, 8).unwrap(), [0; 3]);
-                assert_eq!(bgr(rt, 8, 8).unwrap(), [if light { 255 } else { 0 }; 3]);
-                assert_eq!(
-                    bgr(rt, 9, 8).unwrap(),
-                    if light {
-                        [147, 207, 247]
-                    } else {
-                        [20, 80, 120]
-                    }
-                );
-                assert_eq!(bgr(rt, 10, 8).unwrap(), [7, 8, 255]);
-                assert_eq!(bgr(rt, 11, 8).unwrap(), [0; 3]);
-            })?;
+            renderer.draw(
+                128,
+                96,
+                Some(image(&photo, 1, [8., 8., 11., 9.])),
+                false,
+                PERIOD,
+                |rt| {
+                    assert_eq!(bgr(rt, 7, 8).unwrap(), [0; 3]);
+                    assert_eq!(bgr(rt, 8, 8).unwrap(), [if light { 255 } else { 0 }; 3]);
+                    assert_eq!(
+                        bgr(rt, 9, 8).unwrap(),
+                        if light {
+                            [147, 207, 247]
+                        } else {
+                            [20, 80, 120]
+                        }
+                    );
+                    assert_eq!(bgr(rt, 10, 8).unwrap(), [7, 8, 255]);
+                    assert_eq!(bgr(rt, 11, 8).unwrap(), [0; 3]);
+                },
+            )?;
             assert!(matches!(renderer.gpu, Warmup::Cold));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_detail_never_replaces_or_blends_with_the_preview() -> Result<()> {
+        let window = HiddenWindow::new()?;
+        let mut renderer = Renderer::new(window.0, 1280, 720, false)?;
+        let mut preview = solid(1200, 512, 64);
+        let photo = solid(2400, 1024, 160);
+        preview.original = photo.original;
+        let rect = [0., 0., 1200., 512.];
+        let fit = image(&preview, 1, rect);
+        let detail = Image {
+            preview: Some(&preview),
+            ..image(&photo, 2, rect)
+        };
+        renderer.draw(1280, 720, Some(fit), false, PERIOD, |_| {})?;
+        // Even a zero budget makes bounded progress, one tile per call.
+        renderer.draw(1280, 720, Some(detail), false, Duration::ZERO, |rt| {
+            assert_eq!(bgr(rt, 50, 60).unwrap(), [64; 3]);
+            assert_eq!(bgr(rt, 1100, 60).unwrap(), [64; 3]);
+        })?;
+        assert!(renderer.displaying(1) && renderer.preparing());
+        let mut batches = 0;
+        while renderer.fill_idle(&photo, 2, [1280, 720], rect, Duration::ZERO)? {
+            batches += 1;
+            assert!(batches < 10);
+        }
+        assert!(batches > 0 && renderer.displaying(1));
+        renderer.draw(1280, 720, Some(detail), false, PERIOD, |rt| {
+            for x in [50, 507, 508, 1100] {
+                assert_eq!(bgr(rt, x, 60).unwrap(), [160; 3]);
+            }
+        })?;
+        assert!(renderer.displaying(2) && !renderer.preparing());
+        Ok(())
+    }
+
+    #[test]
+    fn a_reversal_or_new_selection_cancels_the_old_level() -> Result<()> {
+        let window = HiddenWindow::new()?;
+        let mut renderer = Renderer::new(window.0, 1280, 720, false)?;
+        let photo = solid(2400, 1024, 80);
+        let fit = image(&photo, 1, [0., 0., 600., 256.]);
+        let zoom = Image {
+            goal: [0., 0., 1200., 512.],
+            ..fit
+        };
+        renderer.draw(1280, 720, Some(fit), false, PERIOD, |_| {})?;
+        renderer.draw(1280, 720, Some(zoom), true, Duration::ZERO, |_| {})?;
+        assert!(renderer.preparing());
+        renderer.draw(1280, 720, Some(fit), true, PERIOD, |_| {})?;
+        assert!(renderer.staged.is_none());
+        assert_eq!(renderer.texture.as_ref().unwrap().step, 2);
+        renderer.draw(1280, 720, Some(zoom), true, Duration::ZERO, |_| {})?;
+        let other = solid(2400, 1024, 200);
+        renderer.draw(
+            1280,
+            720,
+            Some(image(&other, 2, fit.rect)),
+            false,
+            PERIOD,
+            |rt| {
+                assert_eq!(bgr(rt, 30, 30).unwrap(), [200; 3]);
+            },
+        )?;
+        assert!(renderer.displaying(2) && !renderer.preparing());
+        assert!(renderer.spare.is_none());
         Ok(())
     }
 
@@ -665,6 +1022,10 @@ mod tests {
                 gpu: Warmup::Done,
                 texture: None,
                 light_matte: false,
+                staged: None,
+                upgrade: None,
+                spare: None,
+                scratch: Default::default(),
             };
             println!("Fenced median µs (new fit, same fit, slight zoom, 38%, 100%)");
             let mut id = 0;
@@ -694,8 +1055,9 @@ mod tests {
                         renderer.draw(
                             1280,
                             720,
-                            Some((&photo, id, rect)),
+                            Some(image(&photo, id, rect)),
                             k == 2 || k == 3,
+                            PERIOD,
                             |rt| {
                                 let pixel = bgr(rt, 640, 360).unwrap();
                                 assert!(pixel[0].abs_diff(128) <= 2);

@@ -264,7 +264,8 @@ def smoke(root):
         assert im.getpixel((x + 50, y))[0] < 10
         v.key(49)
         v.post(0x201, 1, packed(x, y))
-        v.post(0x200, 1, packed(x+140, y))
+        # The release can carry a final movement with no intervening mouse move.
+        v.post(0x200, 1, packed(x+90, y))
         v.post(0x202, 0, packed(x+140, y))
         if min(im.width/6000, im.height/4000) < .34:
             v.frame(2)
@@ -272,6 +273,18 @@ def smoke(root):
         assert im.getpixel((x, y))[0] < 10
         assert im.getpixel((x+195, y))[0] > 245
         assert im.getpixel((x+205, y))[0] < 10
+        # At 1:1, holding Z fits the entire photo. Auto-repeat must leave
+        # the original, panned position intact for key-up.
+        v.key(ord('Z'))
+        v.post(0x100, ord('Z'), 1 << 30)
+        overview = v.capture()
+        assert overview.getpixel((x, y))[0] > 245
+        assert overview.getpixel((x+50, y))[0] < 10
+        v.post(0x101, ord('Z'), 0xc0000001)
+        restored = v.capture()
+        assert restored.getpixel((x, y))[0] < 10
+        assert restored.getpixel((x+195, y))[0] > 245
+        assert restored.getpixel((x+205, y))[0] < 10
         v.post(0x112, 0xf020)
         wait_for(lambda: u.IsIconic(v.hwnd))
         time.sleep(.3)
@@ -281,7 +294,7 @@ def smoke(root):
         assert im.getpixel((x+195, y))[0] > 245
         assert im.getpixel((x+205, y))[0] < 10
     print('PASS | alpha, matte, zoom, drag, fit, navigation, side buttons, bad file, '
-          'fullscreen, key repeat, restore, small window, JPEG detail, minimize')
+          'fullscreen, key repeat, restore, small window, JPEG detail, hold Z, minimize')
 
 
 def benchmark(root, path, runs, sample=1):

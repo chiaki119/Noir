@@ -5,7 +5,7 @@ use windows::{
         Direct2D::{Common::*, *},
         DirectWrite::*,
     },
-    core::{Result, w},
+    core::{Interface, Result, w},
 };
 use windows_numerics::Vector2;
 
@@ -65,16 +65,18 @@ impl Layout {
             }
         }
         if self.empty {
-            visit(Open, [self.w / 2., self.h / 2. + 36., 154., 42.]);
+            let width = if chinese() { 144. } else { 164. };
+            visit(Open, [self.w / 2., self.h / 2. + 54., width, 42.]);
         } else if self.edge == Edge::Bottom {
             let mut x = self.w / 2. - 166.;
+            // Put the visual gaps inside the two outer zoom buttons, keeping hit areas contiguous.
             for (action, width) in [
-                (Prev, 40.),
-                (Next, 40.),
-                (Minus, 36.),
-                (Actual, 64.),
-                (Plus, 36.),
-                (Fit, 40.),
+                (Prev, 38.),
+                (Next, 38.),
+                (Minus, 50.),
+                (Actual, 42.),
+                (Plus, 50.),
+                (Fit, 38.),
                 (Info, 38.),
                 (Full, 38.),
             ] {
@@ -86,7 +88,7 @@ impl Layout {
     pub fn hit(self, x: f32, y: f32) -> Option<Action> {
         let mut hit = None;
         self.buttons(|a, [cx, cy, w, h]| {
-            if (x - cx).abs() < w / 2. && (y - cy).abs() < h / 2. {
+            if x >= cx - w / 2. && x < cx + w / 2. && (y - cy).abs() < h / 2. {
                 hit = Some(a);
             }
         });
@@ -98,6 +100,7 @@ pub struct Overlay<'a> {
     pub layout: Layout,
     pub opacity: f32,
     pub hover: Option<Action>,
+    pub pressed: Option<Action>,
     pub title: &'a str,
     pub info: Option<&'a str>,
     pub status: Option<&'a str>,
@@ -153,10 +156,47 @@ impl Fonts {
             normal: font(14., false, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             small: font(12., false, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             title: font(13., false, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-            wordmark: font(52., true, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            wordmark: font(76., true, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             factory,
             dpi,
         })
+    }
+
+    fn draw_wordmark(&self, p: &Painter<'_>, x: f32, y: f32) -> Result<()> {
+        // Keep the period on the same baseline and let DirectWrite center the full word.
+        unsafe {
+            let layout = self.factory.CreateTextLayout(
+                w!("Noir.").as_wide(),
+                &self.wordmark,
+                240. * p.d,
+                100. * p.d,
+            )?;
+            layout.cast::<IDWriteTextLayout1>()?.SetCharacterSpacing(
+                0.,
+                -4.18 * p.d,
+                0.,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: 5,
+                },
+            )?;
+            let dot = p.rt.CreateSolidColorBrush(&rgb(0xdf8967), None)?;
+            layout.SetDrawingEffect(
+                &dot,
+                DWRITE_TEXT_RANGE {
+                    startPosition: 4,
+                    length: 1,
+                },
+            )?;
+            p.pen.SetColor(&rgb(0xfaf8ef));
+            p.rt.DrawTextLayout(
+                p.pt(x - 120., y - 50.),
+                &layout,
+                &p.pen,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
     }
 
     pub fn draw(&mut self, rt: &ID2D1HwndRenderTarget, scene: Overlay) -> Result<()> {
@@ -177,17 +217,17 @@ impl Fonts {
             if let Some(error) = scene.error {
                 p.text(&self.normal, error, [x, y - 46., l.w - 42., 28.], 0.92);
                 p.text(&self.small, scene.title, [x, y - 18., l.w - 42., 24.], 0.6);
+                p.text(
+                    &self.small,
+                    tr("or drop a photo here", "或将图片拖到这里"),
+                    [x, y + 98., 210., 24.],
+                    0.56,
+                );
             } else if let Some(status) = scene.status {
                 p.text(&self.normal, status, [x, y - 34., l.w - 32., 24.], 0.65);
             } else {
-                p.text(&self.wordmark, "Noir", [x, y - 47., 200., 80.], 0.96);
+                self.draw_wordmark(&p, x, y - 39.)?;
             }
-            p.text(
-                &self.small,
-                tr("or drop a photo here", "或将图片拖到这里"),
-                [x, y + 83., 210., 24.],
-                0.56,
-            );
         } else {
             unsafe {
                 p.pen.SetOpacity(scene.opacity);
@@ -249,28 +289,50 @@ impl Fonts {
         }
         l.buttons(|a, r @ [cx, cy, w, h]| {
             let hot = scene.hover == Some(a);
-            let col = if hot { 1. } else { 0.83 };
+            let toolbar = !l.empty && l.edge == Edge::Bottom;
+            let col = if hot {
+                1.
+            } else if !toolbar {
+                0.83
+            } else if a == Actual {
+                0.875
+            } else {
+                0.79
+            };
             if l.empty && a == Open {
-                p.panel(r, 6., if hot { 0.19 } else { 0.105 }, 1.);
-                p.outline(r, 6., if hot { 0.44 } else { 0.25 });
-                p.folder(cx - 40., cy, 0.9);
+                let fill = if hot { 0xfaf8ef } else { 0xeeeae0 };
+                p.fill(r, 7., rgb(fill));
+                p.folder(cx - w / 2. + 37., cy, 0.085);
                 p.text(
                     &self.normal,
                     tr("Open photo", "打开图片"),
-                    [cx + 12., cy, 98., h],
-                    0.94,
+                    [cx + 15., cy, w - 48., h],
+                    0.085,
                 );
                 return;
             }
             if hot {
                 if a == Close {
                     p.red(r);
+                } else if toolbar {
+                    let pressed = scene.pressed == Some(a);
+                    let width = if a == Actual { 42. } else { 30. };
+                    p.panel(
+                        [cx, cy, width, 30.],
+                        6.,
+                        if pressed { 0.22 } else { 0.165 },
+                        1.,
+                    );
                 } else {
                     p.panel([cx, cy, w - 3., h - 4.], 4., 0.2, 1.);
                 }
             }
             let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
-                p.line([cx + x1, cy + y1, cx + x2, cy + y2], col, 1.25)
+                p.line(
+                    [cx + x1, cy + y1, cx + x2, cy + y2],
+                    col,
+                    if toolbar { 1.2 } else { 1.25 },
+                )
             };
             match a {
                 Open => p.folder(cx, cy, col),
@@ -292,8 +354,8 @@ impl Fonts {
                 }
                 Prev | Next => {
                     let s = if a == Prev { 1. } else { -1. };
-                    line(3. * s, -6., -3. * s, 0.);
-                    line(-3. * s, 0., 3. * s, 6.);
+                    line(2.8 * s, -5.6, -3.05 * s, 0.25);
+                    line(-3.05 * s, -0.25, 2.8 * s, 5.6);
                 }
                 Minus | Plus => {
                     line(-6., 0., 6., 0.);
@@ -302,8 +364,8 @@ impl Fonts {
                     }
                 }
                 Fit => {
-                    p.outline([cx, cy, 16., 12.], 1., col);
-                    p.panel([cx, cy, 9., 6.], 0., col, 1.);
+                    p.outline([cx, cy, 15., 12.], 1.6, col);
+                    p.outline([cx, cy, 8., 5.], 0.55, col);
                 }
                 Full => {
                     for dx in [-1., 1.] {
@@ -328,8 +390,17 @@ impl Fonts {
                             None,
                         );
                     }
-                    line(0., -1., 0., 4.);
-                    line(0., -4., 0., -2.5);
+                    line(0., -1., 0., 3.8);
+                    unsafe {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: p.pt(cx, cy - 3.45),
+                                radiusX: 0.82 * p.d,
+                                radiusY: 0.82 * p.d,
+                            },
+                            &p.pen,
+                        );
+                    }
                 }
                 Actual => p.text(&self.small, &percent(scene.scale), r, col),
                 _ => {}
@@ -353,6 +424,16 @@ fn color(v: f32, a: f32) -> D2D1_COLOR_F {
         g: v,
         b: v,
         a,
+    }
+}
+
+fn rgb(hex: u32) -> D2D1_COLOR_F {
+    let [_, r, g, b] = hex.to_be_bytes();
+    D2D1_COLOR_F {
+        r: r as f32 / 255.,
+        g: g as f32 / 255.,
+        b: b as f32 / 255.,
+        a: 1.,
     }
 }
 
@@ -387,8 +468,11 @@ impl Painter<'_> {
         }
     }
     fn panel(&self, r: [f32; 4], radius: f32, v: f32, a: f32) {
-        self.ink(v, a);
+        self.fill(r, radius, color(v, a));
+    }
+    fn fill(&self, r: [f32; 4], radius: f32, fill: D2D1_COLOR_F) {
         unsafe {
+            self.pen.SetColor(&fill);
             self.rt
                 .FillRoundedRectangle(&self.rounded(r, radius), &self.pen)
         }
@@ -476,8 +560,14 @@ mod tests {
         l.edge = Edge::Bottom;
         assert_eq!(l.hit(44., 212.), Some(Prev));
         assert_eq!(l.hit(338., 212.), Some(Full));
+        for x in 24..356 {
+            assert!(l.hit(x as f32, 212.).is_some(), "missed x={x}");
+        }
         l.empty = true;
-        assert_eq!(l.hit(190., 164.), Some(Open));
+        assert_eq!(l.hit(190., 182.), Some(Open));
+        assert_eq!(l.hit(190., 202.), Some(Open));
+        assert_eq!(l.hit(190., 160.), None);
+        assert_eq!(l.hit(190., 204.), None);
         assert_eq!(l.hit(44., 212.), None);
     }
 }

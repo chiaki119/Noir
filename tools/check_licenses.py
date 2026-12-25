@@ -12,8 +12,8 @@ TARGET = "x86_64-pc-windows-msvc"
 DNG_NOTICE = "This product includes DNG technology under license by Adobe."
 FLASHRAW = "cd5e014cad007b836aeccac42a05d99326ee13e3"
 # See docs/licenses.md before changing these review pins.
-CAMERAS = "0dd0693bbf33ec937aa2cde4059e967a935ed0d9215f211690433b0a6127b857"
-GENERATED = "480f41e6682d62579d276ff272528500e07ca9543260d045328b7e57d3d26d8a"
+CAMERAS = "34b843b295e547f7ff2801b5901225ec4d73c2908d7cea13039104d7a8e3ff45"
+GENERATED = "fd0a00ec5e4597b95c9572fc4d768ba82b1f1257a079a2a121484e76ffa97bf7"
 MATRICES = "a3bf9d658cee68f89f87c5f5873c7ea0d919da0e11569346d3566093c89726e6"
 COEFFICIENTS = {
     "bayer.bin": "ce061df9875c4bfa96e44aadb317271b23f31a24037ff28f8e8102fa488512ee",

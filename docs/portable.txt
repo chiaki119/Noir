@@ -12,6 +12,8 @@ for controls or right-click for the menu. Drag the top strip to move the window.
 Wheel           Zoom at the pointer
 Left drag       Pan
 Double-click    Switch between fit and actual pixels
+Hold Z          Check detail at the pointer, or fit the photo if already at 100%
+                Release to return to the previous view
 0 / 1           Fit / actual pixels
 Left / Right    Previous / next in the folder
 Home / End      First / last in the folder
@@ -48,6 +50,8 @@ Noir  ·  简体中文
 滚轮            以指针为中心缩放
 按住左键拖动    平移图片
 双击            在适应窗口与原始比例之间切换
+按住 Z          查看指针处的 100% 细节，已是 100% 时查看全图
+                松开后回到原来的位置和比例
 0 / 1           适应窗口 / 原始比例
 ← / →           同目录上一张 / 下一张
 Home / End      第一张 / 最后一张

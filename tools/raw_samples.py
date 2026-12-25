@@ -1,7 +1,7 @@
 """Fetch hash-pinned CC0 photos for local RAW regression tests (Python 3.11+).
 
 The default set is a Sony A7 III compressed ARW and a Ricoh GR III DNG (56 MiB).
---all selects 26 Sony and Ricoh photos (about 1.1 GiB). Re-run to resume.
+--all selects 27 Sony and Ricoh photos (about 1.1 GiB). Re-run to resume.
 Use --check to verify without networking.
 
 Source and original SHA-256 values: https://raw.pixls.us/json/getrepository.php
@@ -134,6 +134,10 @@ SAMPLES = (
            'https://raw.pixls.us/data/Sony/ILCE-7CR/DSC00802.ARW',
            '9fec10038779ed2590bdcd1e9de102209c00e7a4ec373add4aa0885b21030ef0',
            (6240, 4160), (6240, 4160)),
+    Sample('a5000.arw', 20_611_072,
+           'https://raw.pixls.us/data/Sony/ILCE-5000/_DSC0793.ARW',
+           'a919c8535eed68577f1745fb9674ccf333962628ccdec6d48a6f635208467f6c',
+           (5456, 3632), (1616, 1080)),
 )
 
 
@@ -191,7 +195,7 @@ def download(path, sample):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--all', action='store_true', help='select all 26 samples')
+    parser.add_argument('--all', action='store_true', help=f'select all {len(SAMPLES)} samples')
     parser.add_argument('--check', action='store_true', help='verify existing files only')
     parser.add_argument('--output', type=Path, default=DEFAULT_DIR,
                         help='sample directory (default: target/acceptance/raw)')

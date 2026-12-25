@@ -3,6 +3,7 @@
 use crate::{
     app::App,
     decode::FORMATS,
+    frame::FrameWait,
     lang::tr,
     raw::Mode,
     ui::{
@@ -128,16 +129,38 @@ pub fn run(started: Instant) -> Result<()> {
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        let mut wait = None;
         let mut msg = MSG::default();
         let result = loop {
-            match GetMessageW(&mut msg, None, 0, 0).0 {
-                -1 => break Err(Error::from_thread()),
-                0 => break Ok(()),
-                _ => {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            if let Some(due) = access(|a| a.next_frame) {
+                if Instant::now() >= due && access(App::frame_due) {
+                    // WM_PAINT normally has lower priority than input. Keep a
+                    // busy mouse from starving frames, and never hold APP
+                    // across the synchronous call into the window procedure.
+                    let _ = UpdateWindow(hwnd);
+                }
+                if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    // Peek can itself dispatch sent messages. Recheck the
+                    // deadline in case the animation was just interrupted.
+                    if let Some(next) = access(|a| a.next_frame)
+                        && let Err(e) = wait.get_or_insert_with(FrameWait::new).until(next)
+                    {
+                        break Err(e);
+                    }
+                    continue;
+                }
+                if msg.message == WM_QUIT {
+                    break Ok(());
+                }
+            } else {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    -1 => break Err(Error::from_thread()),
+                    0 => break Ok(()),
+                    _ => {}
                 }
             }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         };
         APP.with(|slot| slot.take());
         result
@@ -368,6 +391,19 @@ fn key(hwnd: HWND, key: usize, repeat: bool) {
         0xbb | 0x6b => Plus,
         0xbd | 0x6d => Minus,
         _ if repeat => return,
+        0x5a if !ctrl => {
+            let mut at = POINT::default();
+            let known =
+                unsafe { GetCursorPos(&mut at).is_ok() && ScreenToClient(hwnd, &mut at).as_bool() };
+            access(|a| {
+                a.begin_peek(if known {
+                    [at.x as f64, at.y as f64]
+                } else {
+                    a.view.center()
+                })
+            });
+            return;
+        }
         0x30 | 0x60 => Fit,
         0x31 | 0x61 => Actual,
         0x49 => Info,
@@ -478,6 +514,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_MOVE | WM_DISPLAYCHANGE => {
+                access(|a| a.frame_period = None);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
                 let _ = SetWindowPos(
@@ -529,6 +569,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             READY => access(App::poll),
+            crate::render::DEVICE_READY => access(App::device_ready),
             WM_TIMER => access(|a| a.timer(wp.0)),
             WM_DROPFILES => {
                 if let Some(path) = dropped_path(HDROP(wp.0 as *mut _)) {
@@ -536,6 +577,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             WM_KEYDOWN => key(hwnd, wp.0, lp.0 & (1 << 30) != 0),
+            WM_KEYUP | WM_SYSKEYUP if wp.0 == 0x5a => access(App::end_peek),
+            WM_KILLFOCUS => {
+                access(App::end_peek);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_SYSKEYDOWN if wp.0 == VK_RETURN.0 as usize => {
                 if lp.0 & (1 << 30) == 0 {
                     execute(hwnd, Full);
@@ -585,11 +631,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     a.wake();
                     let layout = a.layout();
                     a.pressed = layout.hit(p[0] as f32 / a.dpi, p[1] as f32 / a.dpi);
+                    if a.pressed.is_some() && layout.edge == Edge::Bottom {
+                        a.redraw();
+                    }
                     if a.pressed.is_none() {
                         if msg == WM_LBUTTONDBLCLK {
                             if layout.empty {
                                 return true;
                             }
+                            a.end_peek();
                             a.view.toggle(p);
                             a.feedback();
                         } else if !layout.empty {
@@ -609,9 +659,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_LBUTTONUP => {
                 let [x, y] = point(lp);
                 let picked = access(|a| {
-                    if a.drag.take().is_some() {
-                        a.redraw();
-                    }
+                    a.release_drag([x, y]);
                     a.pressed.take().filter(|&button| {
                         Some(button) == a.layout().hit(x as f32 / a.dpi, y as f32 / a.dpi)
                     })

@@ -693,7 +693,14 @@ fn decode_loop(jobs: Receiver<Request>, outbox: Outbox, interrupt: Interrupt) {
             if pending.is_some() {
                 break;
             }
-            match jobs.recv_timeout(Duration::from_millis(90)) {
+            // Give the next photo a head start after an explicit step.
+            // Keep the longer grace period on open, refinement and look-back.
+            let delay = if i == 0 && job.intent == Intent::Navigate {
+                16
+            } else {
+                90
+            };
+            match jobs.recv_timeout(Duration::from_millis(delay)) {
                 Ok(request) => {
                     pending = Some(request);
                     break;

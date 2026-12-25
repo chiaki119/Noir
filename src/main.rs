@@ -2,6 +2,7 @@
 
 mod app;
 mod decode;
+mod frame;
 mod lang;
 mod loader;
 mod raw;

@@ -264,7 +264,7 @@ fn supported(raw: &FlashRaw<'_>) -> bool {
         {
             match (meta.model.trim(), info.compression) {
                 ("DSLR-A100", SonyArw1)
-                | ("ILCE-7M2", SonyArw2)
+                | ("ILCE-5000" | "ILCE-7M2", SonyArw2)
                 | ("ILCE-7M3" | "ILCE-7M4" | "ILCE-7CR", SonyArw2 | Uncompressed)
                 | ("ILCE-7RM5", SonyArw2 | SonyLossless) => bayer,
                 ("ILCE-7M4" | "ILCE-7CR", SonyLossless) => {

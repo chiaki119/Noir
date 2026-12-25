@@ -11,13 +11,13 @@
 
 <sub>Noir on Windows · Photograph © chiaki119</sub>
 
-Open a photo and move the pointer away. The controls fade, leaving the picture on a black canvas. Roll the wheel to look closer, double-click to check focus at actual pixels, then use the arrow keys to walk through the folder.
+Open a photo and move the pointer away. The controls fade, leaving the picture on a black canvas. Roll the wheel to look closer, or hold **Z** over a detail to check focus at actual pixels. Release the key to return to the same view, then use the arrow keys to walk through the folder.
 
 Noir is a native Win32 app written in Rust. It reads files in place, keeps a small cache of neighboring images and leaves your originals untouched. There is no catalog, account or background service.
 
 ## Get started
 
-Run **Noir.exe** on 64-bit Windows 10 or 11. The [portable ZIP](https://github.com/chiaki119/Noir/releases/download/v0.2.0/Noir-0.2.0-windows-x64.zip) adds a bilingual quick guide and licenses. Extract it anywhere. The app also runs alone, without an installer, separate RAW extension or Visual C++ redistributable.
+Run **Noir.exe** on 64-bit Windows 10 or 11. The [portable ZIP](https://github.com/chiaki119/Noir/releases/download/v0.3.0/Noir-0.3.0-windows-x64.zip) adds a bilingual quick guide and licenses. Extract it anywhere. The app also runs alone, without an installer, separate RAW extension or Visual C++ redistributable.
 
 Drop a picture into the window, press **Ctrl+O**, or pass a path such as `Noir.exe ".\Pictures\Dusk.jpg"`. Move to the bottom edge for controls, drag the top edge to move the window, or right-click for the menu. The interface follows Windows in English or Simplified Chinese.
 
@@ -29,6 +29,7 @@ The executable is unsigned. To verify a download, compare `Get-FileHash .\Noir.e
 | --- | --- |
 | Zoom at the pointer · pan | Wheel · left drag |
 | Toggle fit and actual pixels at the pointer | Double-click |
+| Check detail at the pointer, or see the whole photo when already at 100% | Hold **Z** and release to return |
 | Fit without enlarging · actual pixels | Middle click or **0** · **1** |
 | Zoom at the center | **+** / **−** |
 | Previous · next | **←** / **→**, Page Up / Page Down, Backspace / Space, mouse side buttons |
@@ -48,7 +49,7 @@ The executable is unsigned. To verify a download, compare `Get-FileHash .\Noir.e
 
 | Format | Tested cameras |
 | --- | --- |
-| Sony ARW | DSLR-A100, α7 II, α7 III, α7 IV, α7R V, α7CR |
+| Sony ARW | DSLR-A100, α5000, α7 II, α7 III, α7 IV, α7R V, α7CR |
 | Ricoh DNG | GR, GR II, GR III, GR IIIx, GR IV (color) |
 
 Check the [tested compression modes and limits](docs/raw.md) before relying on a particular camera. Other ARW or DNG files may have a readable camera preview. Phone DNGs and other RAW families are outside the current development list.
@@ -57,7 +58,7 @@ Noir handles orientation and converts supported embedded profiles to SDR sRGB. I
 
 ## Performance
 
-On a Ryzen 7 9800X3D with warm file caches, the median time from program entry to the first photo draw was **66 ms** for a 24 MP JPEG, **53 ms** for a compressed α7 III ARW and **72 ms** for a GR IV DNG. These are fitted views on one machine. Full detail, lens corrections and slower storage can take longer. See [measurements and reproduction steps](docs/performance.md).
+Noir schedules zoom and drag updates at the current monitor's refresh rate. When you step through a folder it starts reading the next photo in the direction of travel. See [timing measurements from v0.2.0 and current test instructions](docs/performance.md).
 
 ## Build
 

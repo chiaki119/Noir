@@ -8,7 +8,12 @@ struct Pose {
     offset: [f64; 2],
 }
 
-#[derive(Default)]
+// Critically damped in log scale. A detent feels the same at 8% and 800%.
+// A small initial velocity gives an immediate response without a large first step.
+const OMEGA: f64 = 64.;
+const ATTACK: f64 = 0.14;
+
+#[derive(Clone, Default)]
 pub struct View {
     frame: [f64; 2],
     image: [f64; 2],
@@ -16,6 +21,11 @@ pub struct View {
     pose: Pose,
     target: Pose,
     tick: Option<Instant>,
+    velocity: f64,
+    // Keep the wheel's requested distance separate from the animated
+    // destination when the user reverses a fast, unfinished gesture.
+    origin: f64,
+    requested: f64,
 }
 
 impl View {
@@ -67,24 +77,38 @@ impl View {
     }
 
     pub fn rect(&self) -> [f32; 4] {
+        self.project(self.pose)
+    }
+
+    pub fn target_rect(&self) -> [f32; 4] {
+        self.project(self.target)
+    }
+
+    fn project(&self, pose: Pose) -> [f32; 4] {
         let mut r = [0.; 4];
         for i in 0..2 {
-            let size = self.image[i] * self.pose.scale;
-            let start = (self.frame[i] - size) * 0.5 + self.pose.offset[i];
+            let size = self.image[i] * pose.scale;
+            let start = (self.frame[i] - size) * 0.5 + pose.offset[i];
             // At 1:1 never interpolate between adjacent sensor pixels.
-            r[i] = if self.pose.scale == 1. {
+            let origin = if pose.scale == 1. {
                 start.round()
             } else {
                 start
-            } as f32;
-            r[i + 2] = r[i] + size as f32;
+            };
+            // Round the two endpoints independently, keeping a pinned far
+            // edge steady even when the opposite edge is far off screen.
+            r[i] = origin as f32;
+            r[i + 2] = (origin + size) as f32;
         }
         r
     }
 
     pub fn stop(&mut self) {
         self.tick = None;
+        self.velocity = 0.;
         self.target = self.pose;
+        self.origin = self.pose.scale;
+        self.requested = self.origin;
     }
 
     pub fn pan(&mut self, dx: f64, dy: f64) {
@@ -120,13 +144,36 @@ impl View {
     }
 
     pub fn wheel(&mut self, steps: f64, pointer: [f64; 2]) {
+        if steps == 0. {
+            return;
+        }
         let min = self
             .fit_scale()
             .min(32. / self.image[0].max(self.image[1]))
             .max(0.00001);
-        let mut scale = (self.target.scale * 2f64.powf(steps / 4.)).clamp(min, 64.);
-        if (scale - 1.).abs() < 1e-7 {
-            scale = 1.;
+        let previous = self.requested;
+        self.requested = (previous * 2f64.powf(steps / 4.)).clamp(min, 64.);
+        if (self.requested - 1.).abs() < 1e-7 {
+            self.requested = 1.;
+        } else if (self.requested / self.origin - 1.).abs() < 1e-12 {
+            self.requested = self.origin;
+        }
+        let mut scale = self.requested;
+        // On a fast reversal the requested pose may still be ahead of
+        // the photo. Brake immediately and spread the return detents over
+        // the distance actually travelled. Equal opposite input always
+        // returns to the starting scale, including sub-detent wheels.
+        if (scale - self.origin) * steps < 0.
+            && (self.pose.scale - self.origin) * steps < 0.
+            && ((scale - self.pose.scale) * steps <= 0. || self.target.scale != previous)
+        {
+            let from = if (self.target.scale - self.pose.scale) * steps > 0. {
+                self.target.scale
+            } else {
+                self.pose.scale
+            };
+            let remaining = (scale / self.origin).ln() / (previous / self.origin).ln();
+            scale = self.origin * (from / self.origin).powf(remaining);
         }
         self.zoom_to(scale, pointer);
     }
@@ -143,22 +190,48 @@ impl View {
             self.target.offset[i] = offset + anchor * (1. - ratio);
         }
         self.target.scale = scale;
+        let distance = (scale / self.pose.scale).ln();
+        if distance.abs() < 1e-12 {
+            self.stop();
+            return;
+        }
+        if self.velocity * distance <= 0. {
+            self.velocity = ATTACK * OMEGA * distance;
+        }
         self.tick.get_or_insert_with(Instant::now);
     }
 
     pub fn advance(&mut self, now: Instant) {
         let Some(prev) = self.tick else { return };
-        let dt = now.saturating_duration_since(prev);
-        let ratio = self.target.scale / self.pose.scale;
-        if dt >= Duration::from_millis(110) || (ratio - 1.).abs() < 0.0004 {
+        if now <= prev {
+            return;
+        }
+        let dt = now - prev;
+        let distance = (self.target.scale / self.pose.scale).ln();
+        let seconds = dt.as_secs_f64();
+        // Analytic solution of x'' + 2ωx' + ω²x = 0. Keep the incoming
+        // velocity on retarget and bound it so the response never overshoots.
+        let speed = self
+            .velocity
+            .abs()
+            .min(OMEGA * distance.abs())
+            .copysign(distance);
+        let slope = OMEGA * distance - speed;
+        let decay = (-OMEGA * seconds).exp();
+        let remaining = (distance + slope * seconds) * decay;
+        // Settle below a tenth of a screen pixel, including on a 4K display.
+        if dt >= Duration::from_millis(160)
+            || remaining.abs() * self.frame[0].max(self.frame[1]) < 0.08
+        {
             self.pose = self.target;
             self.clamp();
             self.stop();
             return;
         }
-        let factor = 1. - (-dt.as_secs_f64() / 0.026).exp();
-        let t = (ratio.powf(factor) - 1.) / (ratio - 1.);
-        self.pose.scale *= ratio.powf(factor);
+        self.velocity = (speed + OMEGA * slope * seconds) * decay;
+        let delta = distance - remaining;
+        let t = delta.exp_m1() / distance.exp_m1();
+        self.pose.scale *= delta.exp();
         for i in 0..2 {
             self.pose.offset[i] += (self.target.offset[i] - self.pose.offset[i]) * t;
         }
@@ -178,6 +251,91 @@ mod tests {
         v.reset(4000, 2000);
         v
     }
+    #[test]
+    fn elapsed_time_matches_across_refresh_rates() {
+        let mut reference = None;
+        for hz in [60, 120, 144, 165, 240, 360] {
+            let mut v = camera();
+            let pointer = [620., 370.];
+            for _ in 0..16 {
+                v.wheel(0.25, pointer);
+            }
+            assert!((v.target_scale() - 0.5).abs() < 1e-12);
+            let start = v.tick.unwrap();
+            for i in 1..=hz {
+                let elapsed = Duration::from_secs_f64(i as f64 / hz as f64);
+                if elapsed >= Duration::from_millis(50) {
+                    break;
+                }
+                v.advance(start + elapsed);
+            }
+            v.advance(start + Duration::from_millis(50));
+            let expected = reference.get_or_insert(v.scale());
+            assert!((v.scale() - *expected).abs() < 1e-10);
+            let r = v.rect();
+            assert!(((620. - r[0] as f64) / v.scale() - 2480.).abs() < 0.001);
+            assert!(v.scale() < v.target_scale());
+            v.advance(start + Duration::from_millis(300));
+            assert!(!v.animating());
+            assert_eq!(v.rect(), v.target_rect());
+        }
+    }
+
+    #[test]
+    fn opposite_bursts_cancel_even_before_the_first_paint() {
+        for (count, step, spacing) in [(8, 1., 12), (8, -1., 12), (32, 0.125, 1), (4, 1., 0)] {
+            let mut v = camera();
+            let start = v.rect();
+            let anchor = [651., 410.];
+            let mut now = Instant::now();
+            for direction in [step, -step] {
+                for _ in 0..count {
+                    v.wheel(direction, anchor);
+                    if spacing > 0 {
+                        now = now.max(v.tick.unwrap()) + Duration::from_millis(spacing);
+                        let prev = v.scale();
+                        v.advance(now);
+                        assert!((v.scale() - prev) * direction > 0.);
+                    }
+                }
+            }
+            v.advance(now + Duration::from_millis(300));
+            assert_eq!(v.scale(), 0.25);
+            for (actual, expected) in v.rect().into_iter().zip(start) {
+                assert!((actual - expected).abs() < 0.001);
+            }
+            assert!(!v.animating());
+        }
+    }
+
+    #[test]
+    fn first_step_and_reversal_are_prompt_and_monotone() {
+        let mut v = camera();
+        let p = [299., 341.];
+        let before = v.scale();
+        v.wheel(1., p);
+        let start = v.tick.unwrap();
+        v.advance(start + Duration::from_millis(4));
+        let first = (v.scale() - before) / (v.target_scale() - before);
+        assert!((0.01..0.1).contains(&first));
+        v.wheel(6., p);
+        v.advance(start + Duration::from_millis(16));
+        let peak = v.scale();
+        v.wheel(-1., p);
+        assert!(v.target_scale() < peak);
+        let goal = v.target_scale();
+        for ms in (20..300).step_by(4) {
+            let prev = v.scale();
+            v.advance(start + Duration::from_millis(ms));
+            assert!(v.scale() <= prev && v.scale() >= goal);
+            if ms == 20 {
+                assert!(v.scale() < peak);
+            }
+        }
+        assert_eq!(v.scale(), goal);
+        assert!(!v.animating());
+    }
+
     #[test]
     fn zoom_keeps_point_during_and_after_motion() {
         let mut v = camera();

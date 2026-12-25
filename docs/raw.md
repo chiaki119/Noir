@@ -11,6 +11,7 @@ The table covers working files in this release. Other firmware, drive modes and 
 | Camera | Sensor data tested | Notes |
 | --- | --- | --- |
 | Sony DSLR-A100 | ARW1 | 3872 × 2592. The embedded JPEG is only 640 × 480. |
+| Sony α5000 (ILCE-5000) | ARW2, 12-bit compressed | 5456 × 3632 with a 1616 × 1080 camera JPEG. Landscape and portrait checked. Added in v0.3.0. |
 | Sony α7 II | ARW2 | Daylight and tungsten samples. |
 | Sony α7 III | ARW2 and uncompressed | Both 12-bit and 14-bit source labels on compressed files. The test JPEG is 1616 × 1080. |
 | Sony α7 IV | ARW2, uncompressed, lossless L/M/S | Full-frame M and S are three-channel data. |
@@ -51,6 +52,6 @@ This version is for viewing on an SDR sRGB display. It does not provide a calibr
 
 The Rust tests construct a small lossless Bayer DNG in memory with a known crop, orientation and brightness step. The [desktop verifier](../tools/verify_raw.py) exercises both sources and full detail in the actual executable. It clears preview and sensor segments in separate temporary copies of the pinned GR III file, checks the other source still works, then tests a truncated header and recovery.
 
-[The sample list](../tools/raw_samples.py) pins 26 CC0 files from [raw.pixls.us](https://raw.pixls.us/) by size and SHA-256. The optional GR IV check uses [DNG sample 1 from Raw-Files](https://raw-files.com/ricoh.html), downloaded separately under the photographer's terms. It is outside the CC0 set. No RAW photos ship with this repository. See the [test commands and measurements](performance.md).
+[The sample list](../tools/raw_samples.py) pins 27 CC0 files from [raw.pixls.us](https://raw.pixls.us/) by size and SHA-256. The optional GR IV check uses [DNG sample 1 from Raw-Files](https://raw-files.com/ricoh.html), downloaded separately under the photographer's terms. It is outside the CC0 set. No RAW photos ship with this repository. See the [test commands and measurements](performance.md).
 
 This product includes DNG technology under license by Adobe.

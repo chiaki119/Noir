@@ -45,7 +45,7 @@ cargo test --locked --release
 python tools/release.py
 ```
 
-The desktop checks need an interactive session, Python 3.11+, Pillow with window capture support and psutil. The default public sample set is two files, about 56 MiB. The full 26-file CC0 set takes about 1.09 GiB. Downloads stay under the ignored target directory.
+The desktop checks need an interactive session, Python 3.11+, Pillow with window capture support and psutil. The default public sample set is two files, about 56 MiB. The full 27-file CC0 set takes about 1.11 GiB. Downloads stay under the ignored target directory.
 
 ```powershell
 python -m pip install "Pillow>=11.2.1" psutil
