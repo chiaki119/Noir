@@ -2,6 +2,11 @@
   "version": 1,
   "cameras": [
     {
+      "make": "FUJIFILM", "model": "GFX100S",
+      "canonical_make": "Fujifilm", "canonical_model": "GFX100S",
+      "color_matrix": [16212, -8423, -1583, -4336, 12583, 1937, -195, 726, 6199]
+    },
+    {
       "make": "SONY", "model": "DSLR-A100",
       "canonical_make": "Sony", "canonical_model": "DSLR-A100",
       "color_matrix": [9437, -2812, -774, -8405, 16215, 2291, -709, 596, 7181]
@@ -38,6 +43,7 @@
     }
   ],
   "exposures": [
+    {"canonical_make": "Fujifilm", "model": "GFX100S", "ev": -0.1, "files": 2},
     {"canonical_make": "Sony", "model": "DSLR-A100", "ev": -0.4, "files": 1},
     {"canonical_make": "Sony", "model": "ILCE-5000", "ev": 0.3, "files": 1},
     {"canonical_make": "Sony", "model": "ILCE-7CR", "ev": 0.35, "files": 9},

@@ -104,9 +104,7 @@ pub fn run(started: Instant) -> Result<()> {
         )?;
         let mut app = App::new(hwnd, started);
         app.resize();
-        if let Some(path) = std::env::args_os().nth(1) {
-            app.open(path.into());
-        }
+        app.open(std::env::args_os().skip(1).map(PathBuf::from).collect());
         APP.with(|slot| slot.replace(Some(app)));
         DragAcceptFiles(hwnd, true);
         let dark = 1u32;
@@ -132,7 +130,7 @@ pub fn run(started: Instant) -> Result<()> {
         let mut wait = None;
         let mut msg = MSG::default();
         let result = loop {
-            if let Some(due) = access(|a| a.next_frame) {
+            if let Some(due) = access(|a| a.deadline()) {
                 if Instant::now() >= due && access(App::frame_due) {
                     // WM_PAINT normally has lower priority than input. Keep a
                     // busy mouse from starving frames, and never hold APP
@@ -142,7 +140,7 @@ pub fn run(started: Instant) -> Result<()> {
                 if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     // Peek can itself dispatch sent messages. Recheck the
                     // deadline in case the animation was just interrupted.
-                    if let Some(next) = access(|a| a.next_frame)
+                    if let Some(next) = access(|a| a.deadline())
                         && let Err(e) = wait.get_or_insert_with(FrameWait::new).until(next)
                     {
                         break Err(e);
@@ -182,6 +180,38 @@ fn client(hwnd: HWND, lp: LPARAM) -> [f64; 2] {
     [pt.x as f64, pt.y as f64]
 }
 
+fn screen_bounds(hwnd: HWND, suggested: Option<&RECT>) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the suggested rectangle, if present, is a private copy of
+    // WM_DPICHANGED's screen coordinates and is only read during this call.
+    unsafe {
+        let monitor = match suggested {
+            Some(r) => MonitorFromRect(r, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcMonitor)
+    }
+}
+
+fn reposition(hwnd: HWND, r: RECT) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn fullscreen(hwnd: HWND) {
     unsafe {
         let saved = access(|a| a.restore.take());
@@ -202,17 +232,10 @@ fn fullscreen(hwnd: HWND) {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+            let Some(r) = screen_bounds(hwnd, None) else {
+                return;
             };
-            if GetWindowPlacement(hwnd, &mut placement).is_err()
-                || !GetMonitorInfoW(
-                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                    &mut monitor,
-                )
-                .as_bool()
-            {
+            if GetWindowPlacement(hwnd, &mut placement).is_err() {
                 return;
             }
             access(|a| a.restore = Some(placement));
@@ -221,7 +244,6 @@ fn fullscreen(hwnd: HWND) {
                 GWL_STYLE,
                 (WS_POPUP | WS_VISIBLE | WS_SYSMENU | WS_MINIMIZEBOX).0 as i32,
             );
-            let r = monitor.rcMonitor;
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOP),
@@ -233,8 +255,7 @@ fn fullscreen(hwnd: HWND) {
             );
         }
         access(|a| {
-            a.edge = Edge::None;
-            a.hover = None;
+            a.clear_chrome();
             a.wake();
             a.resize();
         });
@@ -242,8 +263,10 @@ fn fullscreen(hwnd: HWND) {
     }
 }
 
-fn file_dialog(hwnd: HWND) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 32768];
+fn file_dialog(hwnd: HWND) -> Vec<PathBuf> {
+    // A single path or one shared directory followed by many base names.
+    // Reserve the larger buffer only while the native picker is open.
+    let mut buf = vec![0u16; 1 << 20];
     let title = HSTRING::from(tr("Open photo", "打开图片"));
     let patterns = FORMATS
         .iter()
@@ -268,22 +291,74 @@ fn file_dialog(hwnd: HWND) -> Option<PathBuf> {
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR
             | OFN_EXPLORER
+            | OFN_ALLOWMULTISELECT
             | OFN_HIDEREADONLY,
         ..Default::default()
     };
     if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
-        return None;
+        return Vec::new();
     }
-    Some(OsString::from_wide(&buf[..buf.iter().position(|&n| n == 0)?]).into())
+    selected_paths(&buf)
+}
+
+fn selected_paths(buf: &[u16]) -> Vec<PathBuf> {
+    let mut names = buf
+        .split(|&c| c == 0)
+        .take_while(|s| !s.is_empty())
+        .map(OsString::from_wide);
+    let Some(first) = names.next() else {
+        return Vec::new();
+    };
+    let root = PathBuf::from(first);
+    let mut paths: Vec<_> = names.map(|name| root.join(name)).collect();
+    if paths.is_empty() {
+        paths.push(root);
+    }
+    paths
+}
+
+fn cancel_input(hwnd: HWND) {
+    access(|a| {
+        a.repeat_key = None;
+        a.cancel_pointer();
+        a.end_peek();
+    });
+    // ReleaseCapture may dispatch WM_CAPTURECHANGED synchronously.
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
 }
 
 fn execute(hwnd: HWND, action: Action) {
+    if matches!(
+        action,
+        Help | Open
+            | Browse
+            | Min
+            | Max
+            | Full
+            | Reload
+            | Camera
+            | Develop
+            | Clockwise
+            | Counterclockwise
+            | First
+            | Last
+            | Prev
+            | Next
+    ) {
+        cancel_input(hwnd);
+    }
+    if action != Help && access(|a| a.help) {
+        access(|a| a.action(Help));
+    }
     unsafe {
         match action {
             Open => {
-                if let Some(path) = file_dialog(hwnd) {
-                    access(|a| a.open(path));
-                }
+                let paths = file_dialog(hwnd);
+                access(|a| a.open(paths));
             }
             Min => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -308,6 +383,7 @@ fn execute(hwnd: HWND, action: Action) {
 }
 
 fn popup(hwnd: HWND, lp: LPARAM) {
+    cancel_input(hwnd);
     let [mut x, mut y] = point(lp);
     if x == -1. && y == -1. {
         let mut r = RECT::default();
@@ -318,18 +394,43 @@ fn popup(hwnd: HWND, lp: LPARAM) {
         y = (r.bottom + r.top) as f64 / 2.;
     }
     let mode = access(|a| a.raw_mode());
+    let selection = access(|a| a.selection());
+    let has_path = access(|a| a.has_path());
+    let gif = access(|a| a.animation());
     let items = [
         (Open, tr("Open photo…\tCtrl+O", "打开图片…\tCtrl+O")),
+        (
+            Browse,
+            tr("Browse all in folder", "浏览所在文件夹的全部图片"),
+        ),
         (Reload, tr("Reload\tF5", "重新加载\tF5")),
         (Prev, tr("Previous\t←", "上一张\t←")),
         (Next, tr("Next\t→", "下一张\t→")),
         (Fit, tr("Fit to window\t0", "适应窗口\t0")),
         (Actual, tr("Actual pixels\t1", "实际像素\t1")),
+        (
+            KeepView,
+            tr("Keep view across photos\tL", "翻图时保留视角\tL"),
+        ),
         (Plus, tr("Zoom in\t+", "放大\t+")),
         (Minus, tr("Zoom out\t−", "缩小\t−")),
+        (Clockwise, tr("Rotate right\tR", "向右旋转\tR")),
+        (
+            Counterclockwise,
+            tr("Rotate left\tShift+R", "向左旋转\tShift+R"),
+        ),
         (Develop, tr("Develop RAW\tD", "RAW 显影\tD")),
         (Camera, tr("Camera JPEG\tC", "相机 JPEG\tC")),
         (Info, tr("Photo info\tI", "图片信息\tI")),
+        (Histogram, tr("Luminance histogram\tH", "亮度直方图\tH")),
+        (
+            Play,
+            if access(|a| a.playing()) {
+                tr("Pause GIF\tP", "暂停动图\tP")
+            } else {
+                tr("Play GIF\tP", "播放动图\tP")
+            },
+        ),
         (
             Matte,
             tr(
@@ -338,21 +439,42 @@ fn popup(hwnd: HWND, lp: LPARAM) {
             ),
         ),
         (Full, tr("Full screen\tF11", "切换全屏\tF11")),
+        (Help, tr("Keyboard shortcuts\tF1", "键盘快捷键\tF1")),
         (Close, tr("Close\tAlt+F4", "关闭\tAlt+F4")),
     ];
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let empty = access(|a| a.layout().empty);
         for (i, (action, label)) in items.iter().enumerate() {
-            if mode.is_none() && matches!(action, Develop | Camera) {
+            if (mode.is_none() && matches!(action, Develop | Camera))
+                || (!has_path && matches!(action, Reload | Prev | Next))
+                || (!selection && *action == Browse)
+                || (!gif && *action == Play)
+                || (empty && *action == KeepView)
+                || (empty
+                    && matches!(
+                        action,
+                        Fit | Actual
+                            | Plus
+                            | Minus
+                            | Clockwise
+                            | Counterclockwise
+                            | Info
+                            | Histogram
+                            | Matte
+                    ))
+            {
                 continue;
             }
             if matches!(action, Prev | Fit | Develop | Info | Close) {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             }
-            let flags = if empty && matches!(action, Fit | Actual | Plus | Minus | Info | Matte) {
-                MF_GRAYED
-            } else if (*action == Matte && access(|a| a.light))
+            let flags = if (*action == Matte && access(|a| a.light))
+                || (*action == Info && access(|a| a.information()))
+                || (*action == Histogram && access(|a| a.histogram))
+                || (*action == KeepView && access(|a| a.locked))
+                || (*action == Full && access(|a| a.restore.is_some()))
+                || (*action == Help && access(|a| a.help))
                 || (*action == Camera && mode == Some(Mode::Camera))
                 || (*action == Develop && mode == Some(Mode::Develop))
             {
@@ -383,7 +505,27 @@ fn popup(hwnd: HWND, lp: LPARAM) {
 
 fn key(hwnd: HWND, key: usize, repeat: bool) {
     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+    if access(|a| a.help) {
+        if repeat || matches!(key, 0x10..=0x12) {
+            return;
+        }
+        execute(hwnd, Help);
+        if matches!(key, 0x1b | 0x70 | 0xbf | 0x0d | 0x20) {
+            return;
+        }
+    }
+    if (shift || ctrl) && (0x25..=0x28).contains(&key) {
+        let axis = usize::from(matches!(key, 0x26 | 0x28));
+        let direction = if key <= 0x26 { 1. } else { -1. };
+        access(|a| a.key_pan(axis, direction, ctrl));
+        return;
+    }
     let action = match key as u16 {
+        0x4f if ctrl && !repeat => Open,
+        _ if ctrl && !matches!(key, 0xbb | 0x6b | 0xbd | 0x6d | 0x30 | 0x60 | 0x31 | 0x61) => {
+            return;
+        }
         0x25 | 0x21 | 0x08 => Prev,
         0x27 | 0x22 | 0x20 => Next,
         0x24 => First,
@@ -407,8 +549,14 @@ fn key(hwnd: HWND, key: usize, repeat: bool) {
         0x30 | 0x60 => Fit,
         0x31 | 0x61 => Actual,
         0x49 => Info,
-        0x43 if !ctrl => Camera,
-        0x44 if !ctrl => Develop,
+        0x48 => Histogram,
+        0x50 => Play,
+        0x4c => KeepView,
+        0x43 => Camera,
+        0x44 => Develop,
+        0x52 if shift => Counterclockwise,
+        0x52 => Clockwise,
+        0x70 | 0xbf => Help,
         0x54 => Matte,
         0x74 => Reload,
         0x7a | 0x46 => Full,
@@ -416,11 +564,21 @@ fn key(hwnd: HWND, key: usize, repeat: bool) {
         0x0d => Full,
         0x1b if access(|a| a.restore.is_some()) => Full,
         0x1b => Close,
-        0x4f if ctrl => Open,
         _ => return,
     };
-    if repeat && matches!(action, Prev | Next) {
-        access(|a| a.repeating_step(action));
+    if matches!(action, Prev | Next) {
+        if repeat {
+            // Space can dismiss help. Repeating that press must not start
+            // browsing. A press begun before a focus change is also stale.
+            access(|a| {
+                if a.repeat_key == Some(key) {
+                    a.repeating_step(action);
+                }
+            });
+        } else {
+            execute(hwnd, action);
+            access(|a| a.repeat_key = Some(key));
+        }
     } else {
         execute(hwnd, action);
     }
@@ -428,7 +586,7 @@ fn key(hwnd: HWND, key: usize, repeat: bool) {
 
 fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
     let [x, y] = client(hwnd, lp);
-    let Some(layout) = access(|a| Some(a.layout())) else {
+    let Some((layout, help)) = access(|a| Some((a.layout(), a.help))) else {
         return LRESULT(HTCLIENT as isize);
     };
     let x = x as f32 / layout.dpi;
@@ -448,7 +606,8 @@ fn hit_test(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 _ => HTCLIENT,
             };
         }
-        if hit == HTCLIENT && y < 40. && x < layout.w - 138. && (x >= 48. || layout.empty) {
+        if !help && hit == HTCLIENT && y < 40. && x < layout.w - 138. && (x >= 48. || layout.empty)
+        {
             hit = HTCAPTION;
         }
     }
@@ -459,7 +618,7 @@ fn cursor() {
     let id = access(|a| {
         if a.hidden {
             None
-        } else if a.drag.is_some() {
+        } else if a.panning() {
             Some(IDC_SIZEALL)
         } else if a.hover.is_some() {
             Some(IDC_HAND)
@@ -472,14 +631,55 @@ fn cursor() {
     }
 }
 
-/// Consumes ownership of the shell's HDROP. Only the first item is opened.
-unsafe fn dropped_path(drop: HDROP) -> Option<PathBuf> {
+/// Consume a shell drop, including selections from different directories.
+/// Walk Explorer's UTF-16 block once. Repeated index queries walk the list
+/// from the beginning for every path, which stalls on large selections.
+unsafe fn dropped_paths(drop: HDROP) -> Vec<PathBuf> {
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    let mut paths = Vec::new();
+    // SAFETY: WM_DROPFILES transfers an HDROP. Validate the variable offset
+    // and length against that allocation, and copy paths before unlocking.
     unsafe {
-        let mut file = vec![0; DragQueryFileW(drop, 0, None) as usize + 1];
-        let len = DragQueryFileW(drop, 0, Some(&mut file)) as usize;
+        let memory = HGLOBAL(drop.0);
+        let size = GlobalSize(memory);
+        if size >= size_of::<DROPFILES>() {
+            let base = GlobalLock(memory);
+            if !base.is_null() {
+                let header = base.cast::<DROPFILES>().read_unaligned();
+                let start = header.pFiles as usize;
+                if (size_of::<DROPFILES>()..size).contains(&start)
+                    && header.fWide.as_bool()
+                    && start % 2 == 0
+                {
+                    let data = std::slice::from_raw_parts(
+                        base.byte_add(start).cast::<u16>(),
+                        (size - start) / 2,
+                    );
+                    for name in data.split_inclusive(|&ch| ch == 0) {
+                        if name.len() < 2 || name.last() != Some(&0) {
+                            break;
+                        }
+                        paths.push(OsString::from_wide(&name[..name.len() - 1]).into());
+                    }
+                }
+                let _ = GlobalUnlock(memory);
+                // Ask the shell to handle legacy ANSI encoding.
+                if !header.fWide.as_bool() && start < size {
+                    let count = DragQueryFileW(drop, u32::MAX, None);
+                    let mut file = Vec::new();
+                    for index in 0..count {
+                        file.resize(DragQueryFileW(drop, index, None) as usize + 1, 0);
+                        let n = DragQueryFileW(drop, index, Some(&mut file)) as usize;
+                        if n > 0 && n < file.len() {
+                            paths.push(OsString::from_wide(&file[..n]).into());
+                        }
+                    }
+                }
+            }
+        }
         DragFinish(drop);
-        (len > 0 && len < file.len()).then(|| OsString::from_wide(&file[..len]).into())
     }
+    paths
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -516,19 +716,23 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_ERASEBKGND => return LRESULT(1),
             WM_MOVE | WM_DISPLAYCHANGE => {
                 access(|a| a.frame_period = None);
+                if msg == WM_DISPLAYCHANGE
+                    && access(|a| a.restore.is_some())
+                    && !IsIconic(hwnd).as_bool()
+                    && let Some(r) = screen_bounds(hwnd, None)
+                {
+                    reposition(hwnd, r);
+                }
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_DPICHANGED => {
                 let r = *(lp.0 as *const RECT);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let target = if access(|a| a.restore.is_some()) {
+                    screen_bounds(hwnd, Some(&r)).unwrap_or(r)
+                } else {
+                    r
+                };
+                reposition(hwnd, target);
                 access(App::resize);
             }
             WM_SIZE => {
@@ -538,10 +742,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     access(App::minimize);
                 }
             }
+            #[cfg(feature = "window-tests")]
+            crate::probe::CAPTURE => return access(crate::probe::capture),
+            #[cfg(feature = "window-tests")]
+            crate::probe::STATE => return access(|a| a.probe_state()),
+            #[cfg(feature = "window-tests")]
+            crate::probe::PEEK => access(|a| a.begin_peek(point(lp))),
+            #[cfg(feature = "window-tests")]
+            crate::probe::HOVER => access(|a| a.motion(point(lp))),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
-                let failure = access(|a| a.paint().err());
+                let failure = access(|a| a.paint(|_| {}).err());
                 if let Some(error) = &failure {
                     FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
                     let mut bounds = RECT::default();
@@ -569,17 +781,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             }
             READY => access(App::poll),
+            crate::inspector::READY => access(App::info_ready),
+            crate::histogram::READY => access(App::histogram_ready),
+            crate::playback::READY => {
+                access(App::play_ready);
+            }
             crate::render::DEVICE_READY => access(App::device_ready),
             WM_TIMER => access(|a| a.timer(wp.0)),
             WM_DROPFILES => {
-                if let Some(path) = dropped_path(HDROP(wp.0 as *mut _)) {
-                    access(|a| a.open(path));
-                }
+                let paths = dropped_paths(HDROP(wp.0 as *mut _));
+                cancel_input(hwnd);
+                access(|a| a.open(paths));
             }
             WM_KEYDOWN => key(hwnd, wp.0, lp.0 & (1 << 30) != 0),
-            WM_KEYUP | WM_SYSKEYUP if wp.0 == 0x5a => access(App::end_peek),
-            WM_KILLFOCUS => {
-                access(App::end_peek);
+            WM_KEYUP | WM_SYSKEYUP => {
+                access(|a| {
+                    if wp.0 == 0x5a {
+                        a.end_peek();
+                    }
+                    if a.repeat_key == Some(wp.0) {
+                        a.repeat_key = None;
+                    }
+                });
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_KILLFOCUS | WM_CANCELMODE => {
+                cancel_input(hwnd);
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_SYSKEYDOWN if wp.0 == VK_RETURN.0 as usize => {
@@ -593,29 +820,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return LRESULT(1);
             }
             WM_MOUSEMOVE => {
-                let mut tracking = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    ..Default::default()
-                };
-                let _ = TrackMouseEvent(&mut tracking);
-                access(|a| a.motion(point(lp)));
-                cursor();
+                let (track, changed) = access(|a| {
+                    let old = (a.hidden, a.hover, a.panning());
+                    a.motion(point(lp));
+                    (!a.tracking, old != (a.hidden, a.hover, a.panning()))
+                });
+                // TME_LEAVE stays armed until Windows reports the exit.
+                if track {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        ..Default::default()
+                    };
+                    if TrackMouseEvent(&mut tracking).is_ok() {
+                        access(|a| a.tracking = true);
+                    }
+                }
+                if changed {
+                    cursor();
+                }
             }
             WM_MOUSELEAVE => {
                 // Moving into the draggable caption also sends WM_MOUSELEAVE,
                 // sometimes *after* the first nonclient motion message.
                 let mut pt = POINT::default();
                 let inside = GetCursorPos(&mut pt).is_ok() && WindowFromPoint(pt) == hwnd;
-                if !inside {
-                    access(|a| {
-                        a.hover = None;
-                        a.edge = Edge::None;
-                        a.redraw();
-                    });
-                }
+                access(|a| {
+                    a.tracking = false;
+                    if !inside {
+                        a.leave_chrome();
+                    }
+                });
             }
+            WM_MOUSEWHEEL if access(|a| a.help) => {}
             WM_MOUSEWHEEL => {
                 access(|a| a.zoom((wp.0 >> 16) as i16 as f64 / 120., client(hwnd, lp)))
             }
@@ -626,12 +864,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_MBUTTONDOWN => execute(hwnd, Fit),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                if access(|a| a.help) {
+                    execute(hwnd, Help);
+                    return ZERO;
+                }
                 let p = point(lp);
                 let open = access(|a| {
                     a.wake();
+                    a.dismiss_hint();
                     let layout = a.layout();
                     a.pressed = layout.hit(p[0] as f32 / a.dpi, p[1] as f32 / a.dpi);
-                    if a.pressed.is_some() && layout.edge == Edge::Bottom {
+                    if a.pressed.is_some() && (layout.edge == Edge::Bottom || layout.empty) {
                         a.redraw();
                     }
                     if a.pressed.is_none() {
@@ -643,8 +886,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             a.view.toggle(p);
                             a.feedback();
                         } else if !layout.empty {
-                            a.view.stop();
-                            a.drag = Some(p);
+                            a.begin_drag(p);
                         }
                     }
                     false
@@ -660,6 +902,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let [x, y] = point(lp);
                 let picked = access(|a| {
                     a.release_drag([x, y]);
+                    if a.pressed.is_some() {
+                        a.redraw();
+                    }
                     a.pressed.take().filter(|&button| {
                         Some(button) == a.layout().hit(x as f32 / a.dpi, y as f32 / a.dpi)
                     })
@@ -672,11 +917,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     execute(hwnd, action);
                 }
             }
-            WM_CAPTURECHANGED => access(|a| {
-                a.drag = None;
-                a.pressed = None;
-                a.redraw();
-            }),
+            WM_CAPTURECHANGED => access(App::cancel_pointer),
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -690,7 +931,7 @@ mod tests {
     use windows::Win32::System::Memory::*;
 
     #[test]
-    fn unicode_drop_opens_first_file() {
+    fn unicode_drop_preserves_the_whole_selection() {
         let first = r"相片\日落 01 📷.png";
         let files: Vec<u16> = format!("{first}\0second.jpg\0\0").encode_utf16().collect();
         let offset = size_of::<DROPFILES>();
@@ -709,8 +950,28 @@ mod tests {
                 .cast::<u16>()
                 .copy_from_nonoverlapping(files.as_ptr(), files.len());
             let _ = GlobalUnlock(mem);
-            assert_eq!(dropped_path(HDROP(mem.0)), Some(PathBuf::from(first)));
+            assert_eq!(
+                dropped_paths(HDROP(mem.0)),
+                [PathBuf::from(first), PathBuf::from("second.jpg")]
+            );
         }
+    }
+
+    #[test]
+    fn picker_accepts_a_full_path_or_multiple_names_with_a_shared_parent() {
+        let paths = |s: &str| selected_paths(&s.encode_utf16().collect::<Vec<_>>());
+        assert!(paths("\0\0").is_empty());
+        assert_eq!(
+            paths("D:\\photos\\1.jpg\0\0"),
+            [PathBuf::from(r"D:\photos\1.jpg")]
+        );
+        assert_eq!(
+            paths("Q:\\示例图库\0日落 2.raf\0日落 1.jpg\0\0ignored"),
+            [
+                PathBuf::from(r"Q:\示例图库\日落 2.raf"),
+                PathBuf::from(r"Q:\示例图库\日落 1.jpg")
+            ]
+        );
     }
 
     #[test]

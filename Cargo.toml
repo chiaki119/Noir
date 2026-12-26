@@ -1,12 +1,16 @@
 [package]
 name = "noir"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Quiet, native Windows photo viewer"
 license = "MIT"
 repository = "https://github.com/chiaki119/Noir"
 publish = false
+
+[features]
+# Direct2D readback for isolated desktop tests. Absent from portable builds.
+window-tests = []
 
 [dependencies]
 flashraw = { version = "=0.7.1", default-features = false, features = ["rayon", "simd"] }
@@ -18,12 +22,10 @@ windows = { version = "=0.62.2", features = [
   "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs",
   "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation",
   "Win32_UI_ColorSystem", "Win32_Globalization",
-  "Win32_System_Threading", "Win32_Security"
+  "Win32_System_Threading", "Win32_System_Ole", "Win32_Security", "Win32_System_Memory",
+  "Win32_Storage_FileSystem"
 ] }
 windows-numerics = "0.3"
-
-[dev-dependencies]
-windows = { version = "=0.62.2", features = ["Win32_System_Memory"] }
 
 [profile.release]
 lto = "thin"

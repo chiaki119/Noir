@@ -1,7 +1,7 @@
 """Fetch hash-pinned CC0 photos for local RAW regression tests (Python 3.11+).
 
 The default set is a Sony A7 III compressed ARW and a Ricoh GR III DNG (56 MiB).
---all selects 27 Sony and Ricoh photos (about 1.1 GiB). Re-run to resume.
+--gfx adds the two GFX100S files. --all selects the whole set. Re-run to resume.
 Use --check to verify without networking.
 
 Source and original SHA-256 values: https://raw.pixls.us/json/getrepository.php
@@ -138,7 +138,21 @@ SAMPLES = (
            'https://raw.pixls.us/data/Sony/ILCE-5000/_DSC0793.ARW',
            'a919c8535eed68577f1745fb9674ccf333962628ccdec6d48a6f635208467f6c',
            (5456, 3632), (1616, 1080)),
+    Sample('gfx14.raf', 109_853_392,
+           'https://raw.pixls.us/data/Fujifilm/GFX100S/Fujifilm-GFX100S-14bits-losslescompressed-4_3.RAF',
+           'd3f5503ed0955d263e0997dab06e1575f927108827a182f27f656ec87ec20dc9',
+           (11648, 8736), (4000, 3000)),
+    Sample('gfx16.raf', 135_619_152,
+           'https://raw.pixls.us/data/Fujifilm/GFX100S/Fujifilm-GFX100S-16bits-losslesscompressed-4_3.RAF',
+           'a7bf8f061b603f7ef5fd29276eb6b2ac57355ca2f589a340117bfff0d03c065c',
+           (11648, 8736), (4000, 3000)),
 )
+
+
+def selected_samples(all_cameras, gfx):
+    if all_cameras:
+        return SAMPLES
+    return SAMPLES[:2] + tuple(s for s in SAMPLES if gfx and s.name.endswith('.raf'))
 
 
 def verify(path, sample):
@@ -196,11 +210,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--all', action='store_true', help=f'select all {len(SAMPLES)} samples')
+    parser.add_argument('--gfx', action='store_true', help='also select 14- and 16-bit GFX100S RAFs')
     parser.add_argument('--check', action='store_true', help='verify existing files only')
     parser.add_argument('--output', type=Path, default=DEFAULT_DIR,
                         help='sample directory (default: target/acceptance/raw)')
     args = parser.parse_args()
-    selected = SAMPLES if args.all else SAMPLES[:2]
+    selected = selected_samples(args.all, args.gfx)
     failures = 0
     for sample in selected:
         path = args.output / sample.name

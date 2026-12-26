@@ -81,7 +81,7 @@ fn develop_crops_and_rotates_the_sensor_at_both_resolutions() {
     let token = CancelToken::new();
     assert!(raw.previews().is_empty());
     for (viewport, size) in [((0, 0), (48, 80)), ((16, 16), (24, 40))] {
-        let photo = develop(&raw, usize::MAX, viewport, limits, &token).unwrap();
+        let photo = develop(&raw, usize::MAX, viewport, limits, &token, None).unwrap();
         assert_eq!(photo.source, Source::Sensor);
         assert_eq!(photo.original, (48, 80));
         assert_eq!((photo.width, photo.height), size);
@@ -98,9 +98,45 @@ fn develop_crops_and_rotates_the_sensor_at_both_resolutions() {
         assert!(green(width / 4) > green(3 * width / 4));
     }
     assert_eq!(
-        camera(&raw, usize::MAX, (0, 0), &mut || false).err(),
+        camera(&raw, usize::MAX, (0, 0), None, &mut || false).err(),
         Some(no_preview())
     );
+}
+
+#[test]
+fn odd_crop_preserves_the_last_row_and_column() {
+    let mut bytes = dng(b"RICOH\0");
+    let pair = [80, 0, 48, 0];
+    let i = bytes.windows(4).position(|p| p == pair).unwrap();
+    bytes[i..i + 4].copy_from_slice(&[79, 0, 47, 0]);
+    let limits = Limits::default();
+    let raw = FlashRaw::open_with(&bytes, limits).unwrap();
+    let photo = develop(
+        &raw,
+        usize::MAX,
+        (16, 16),
+        limits,
+        &CancelToken::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(photo.original, (47, 79));
+    assert_eq!((photo.width, photo.height), photo.original);
+}
+
+#[test]
+fn speculative_limit_applies_to_full_sensor_reads_only() {
+    for ext in ["RAF", "arw", "Dng"] {
+        let file = Path::new("photo").with_extension(ext);
+        assert!(may_prefetch(&file, Mode::Develop, READ_AHEAD));
+        assert!(!may_prefetch(&file, Mode::Develop, READ_AHEAD + 1));
+        assert!(may_prefetch(&file, Mode::Camera, READ_AHEAD + 1));
+    }
+    assert!(may_prefetch(
+        Path::new("file.tif"),
+        Mode::Develop,
+        MAX_INPUT
+    ));
 }
 
 #[test]
@@ -109,12 +145,12 @@ fn prefetch_obeys_budget_and_cancellation() {
     let limits = Limits::default();
     let raw = FlashRaw::open_with(&bytes, limits).unwrap();
     let token = CancelToken::new();
-    let half = |budget| develop(&raw, budget, (16, 16), limits, &token);
+    let half = |budget| develop(&raw, budget, (16, 16), limits, &token, None);
     let required = 24 * 40 * 4;
     assert!(half(required).is_ok());
     assert_eq!(half(required - 1).err(), Some(memory()));
     assert_eq!(
-        develop(&raw, 48 * 80 * 4, (0, 0), limits, &token).err(),
+        develop(&raw, 48 * 80 * 4, (0, 0), limits, &token, None).err(),
         Some(memory())
     );
     token.cancel();
@@ -126,10 +162,111 @@ fn reject_truncated_sensor_data_and_unverified_cameras() {
     let decode = |bytes: &[u8]| {
         let limits = Limits::default();
         let raw = FlashRaw::open_with(bytes, limits).map_err(|_| damaged())?;
-        develop(&raw, usize::MAX, (0, 0), limits, &CancelToken::new())
+        develop(&raw, usize::MAX, (0, 0), limits, &CancelToken::new(), None)
     };
     let mut short = dng(b"RICOH\0");
     short.truncate(short.len() - 256);
     assert_eq!(decode(&short).err(), Some(damaged()));
     assert_eq!(decode(&dng(b"OTHER\0")).err(), Some(unsupported()));
+}
+
+#[test]
+#[ignore = "Set NOIR_RAW_CHECK to a semicolon-separated list of supported camera files"]
+fn sensor_crops_match_full_development() {
+    use std::time::Instant;
+    let list = std::env::var_os("NOIR_RAW_CHECK").expect("specify NOIR_RAW_CHECK");
+    let mut verified = 0;
+    for (i, path) in std::env::split_paths(&list).enumerate() {
+        let data = read(&path, false, &mut || false).unwrap();
+        let limits = limits(available_memory(), false);
+        let raw = FlashRaw::open_with(&data, limits).unwrap();
+        let token = CancelToken::new();
+        let options = options(&raw, false, limits, &token, false);
+        let start = Instant::now();
+        let full = develop(&raw, usize::MAX, (0, 0), limits, &token, None).unwrap();
+        let ms = start.elapsed().as_millis();
+        let (w, h) = full.original;
+        let mut times = Vec::new();
+        for rect @ (x, y, width, height) in [
+            ((w - 1714) / 2, (h - 1171) / 2, 1714, 1171),
+            (0, 0, 751, 681),
+            (w - 737, h - 611, 737, 611),
+            (w / 5 + 1, h / 3, 819, 812),
+        ] {
+            let start = Instant::now();
+            let Some(part) = region::develop(&raw, &options, rect) else {
+                assert!(times.is_empty(), "partial applicability for sample {i}");
+                break;
+            };
+            times.push(start.elapsed().as_millis());
+            assert_eq!((part.width, part.height), (width, height));
+            for (j, row) in part.pixels.chunks_exact(width as usize * 4).enumerate() {
+                let at = ((j + y as usize) * w as usize + x as usize) * 4;
+                if let Some(k) = row.iter().zip(&full.pixels[at..]).position(|(a, b)| a != b) {
+                    panic!("crop mismatch in sample {i} rect {rect:?}, row {j}, byte {k}");
+                }
+            }
+            verified += 1;
+        }
+        println!("sample {i} {w}x{h} full {ms} ms, exact crops (ms) {times:?}");
+    }
+    assert!(
+        verified > 0,
+        "none of the samples qualified for region decoding"
+    );
+}
+
+#[test]
+#[ignore = "Set NOIR_RAW_CHECK to ARW/DNG files to compare both camera preview readers"]
+fn camera_fast_path_matches_whole_file() {
+    use std::time::Instant;
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    let list = std::env::var_os("NOIR_RAW_CHECK").expect("specify NOIR_RAW_CHECK");
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+    let mut verified = 0;
+    let mut total = 0;
+    for (i, path) in std::env::split_paths(&list).enumerate() {
+        if !path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("arw") || s.eq_ignore_ascii_case("dng"))
+        {
+            continue;
+        }
+        for viewport in [(1650, 1107), (0, 0)] {
+            total += 1;
+            let start = Instant::now();
+            let Some(fast) = embedded::camera(&path, usize::MAX, viewport, None, &mut || false)
+            else {
+                println!("sample {i} {viewport:?} fallback");
+                continue;
+            };
+            let fast_ms = start.elapsed().as_millis();
+            let start = Instant::now();
+            let data = read(&path, false, &mut || false).unwrap();
+            let raw = FlashRaw::open_with(&data, limits(available_memory(), false)).unwrap();
+            let reference = camera(&raw, usize::MAX, viewport, None, &mut || false).unwrap();
+            let full_ms = start.elapsed().as_millis();
+            assert_eq!(fast.source, Source::Camera);
+            assert_eq!(fast.original, reference.original);
+            assert_eq!(
+                (fast.width, fast.height),
+                (reference.width, reference.height)
+            );
+            assert!(
+                fast.pixels == reference.pixels,
+                "different pixels for sample {i}"
+            );
+            println!(
+                "sample {i} {viewport:?} exact {}×{}, seek {fast_ms} ms, whole {full_ms} ms",
+                fast.width, fast.height
+            );
+            verified += 1;
+        }
+    }
+    unsafe { CoUninitialize() };
+    println!(
+        "byte-exact {verified}/{total}, fallbacks {}",
+        total - verified
+    );
+    assert!(verified > 0);
 }

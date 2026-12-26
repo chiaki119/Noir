@@ -12,6 +12,7 @@ struct Pose {
 // A small initial velocity gives an immediate response without a large first step.
 const OMEGA: f64 = 64.;
 const ATTACK: f64 = 0.14;
+const TOGGLE_TIME: Duration = Duration::from_millis(110);
 
 #[derive(Clone, Default)]
 pub struct View {
@@ -20,7 +21,11 @@ pub struct View {
     fit: bool,
     pose: Pose,
     target: Pose,
+    // The last intentional framing. A tiny intervening picture may force
+    // both magnification and position to clamp, without changing this pair.
+    reference: Option<([f64; 2], Pose)>,
     tick: Option<Instant>,
+    toggle_from: Option<Pose>,
     velocity: f64,
     // Keep the wheel's requested distance separate from the animated
     // destination when the user reverses a fast, unfinished gesture.
@@ -32,6 +37,68 @@ impl View {
     pub fn reset(&mut self, w: u32, h: u32) {
         self.image = [w as f64, h as f64];
         self.fit();
+    }
+
+    /// Turn around the center of the window. The subject under the center
+    /// stays there at manual zoom, while a fitted image re-fits the new shape.
+    pub fn turn(&mut self, clockwise: bool) {
+        self.image.swap(0, 1);
+        if self.fit {
+            self.fit();
+            return;
+        }
+        let rotate = |[x, y]: [f64; 2]| if clockwise { [-y, x] } else { [y, -x] };
+        self.pose.offset = rotate(self.pose.offset);
+        if let Some((size, pose)) = &mut self.reference {
+            size.swap(0, 1);
+            pose.offset = rotate(pose.offset);
+        }
+        self.clamp();
+        self.stop();
+    }
+
+    /// When camera JPEG and sensor data have the same framing, keep the
+    /// subject and field of view even if they have different pixel counts.
+    pub fn change_source(&mut self, w: u32, h: u32) {
+        self.reference = None;
+        let size = [w as f64, h as f64];
+        let ratio = [self.image[0] / size[0], self.image[1] / size[1]];
+        if self.fit || (ratio[0] / ratio[1] - 1.).abs() > 0.01 {
+            self.reset(w, h);
+            return;
+        }
+        let old = self.pose;
+        self.image = size;
+        self.pose.scale = (old.scale * ratio[0]).clamp(self.minimum_scale(), 64.);
+        self.pose.offset =
+            std::array::from_fn(|i| old.offset[i] * self.pose.scale / (old.scale * ratio[i]));
+        self.clamp();
+        self.stop();
+    }
+
+    /// Compare successive pictures at one magnification. Preserve the
+    /// relative point under the window center, including on different
+    /// resolutions. Fitted photos continue to follow the window.
+    pub fn keep_view(&mut self, w: u32, h: u32) {
+        if self.fit || self.image.contains(&0.) {
+            self.reset(w, h);
+            return;
+        }
+        // A cache hit can arrive before a double-click or wheel zoom
+        // reaches its endpoint. Never lock a transient animation sample.
+        let (previous, pose) = *self.reference.get_or_insert((self.image, self.target));
+        self.image = [w as f64, h as f64];
+        let scale = pose.scale.max(self.minimum_scale());
+        self.pose.offset = std::array::from_fn(|i| {
+            pose.offset[i] * (self.image[i] / previous[i]) * (scale / pose.scale)
+        });
+        self.pose.scale = scale;
+        self.clamp();
+        self.stop();
+    }
+
+    pub fn forget_reference(&mut self) {
+        self.reference = None;
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -50,11 +117,30 @@ impl View {
             .min(1.0)
     }
 
+    fn minimum_scale(&self) -> f64 {
+        self.fit_scale()
+            .min(32. / self.image[0].max(self.image[1]))
+            .max(0.00001)
+    }
+
+    fn settle_wheel(&mut self) {
+        // Returning all the way to a centered fit should restore fit-mode
+        // resize and drag slop. Don't snap a deliberately panned composition.
+        if (self.pose.scale / self.fit_scale() - 1.).abs() < 1e-10
+            && self.pose.offset.iter().all(|v| v.abs() < 1e-6)
+        {
+            self.fit();
+        } else {
+            self.stop();
+        }
+    }
+
     pub fn fitted(&self) -> bool {
         self.fit
     }
 
     pub fn fit(&mut self) {
+        self.reference = None;
         self.fit = true;
         self.pose = Pose {
             scale: self.fit_scale(),
@@ -91,7 +177,9 @@ impl View {
             let start = (self.frame[i] - size) * 0.5 + pose.offset[i];
             // At 1:1 never interpolate between adjacent sensor pixels.
             let origin = if pose.scale == 1. {
-                start.round()
+                // Resolve both half-pixel ties in the same direction,
+                // even as a one-pixel pan crosses the window origin.
+                (start + 0.5).floor()
             } else {
                 start
             };
@@ -104,6 +192,10 @@ impl View {
     }
 
     pub fn stop(&mut self) {
+        // A press can interrupt the return to fit before it reaches center.
+        if self.toggle_from.take().is_some() && self.fit {
+            self.fit = self.pose.scale == self.fit_scale() && self.pose.offset == [0.; 2];
+        }
         self.tick = None;
         self.velocity = 0.;
         self.target = self.pose;
@@ -112,6 +204,7 @@ impl View {
     }
 
     pub fn pan(&mut self, dx: f64, dy: f64) {
+        self.reference = None;
         self.fit = false;
         self.pose.offset[0] += dx;
         self.pose.offset[1] += dy;
@@ -136,10 +229,17 @@ impl View {
     }
 
     pub fn toggle(&mut self, pointer: [f64; 2]) {
+        let from = self.pose;
         if self.target.scale == 1. && !self.fit {
             self.fit();
         } else {
             self.actual(pointer);
+        }
+        // Only double-clicks travel. Z and the keyboard shortcuts stay instant.
+        if self.target.scale != from.scale || self.target.offset != from.offset {
+            self.pose = from;
+            self.toggle_from = Some(from);
+            self.tick = Some(Instant::now());
         }
     }
 
@@ -147,10 +247,10 @@ impl View {
         if steps == 0. {
             return;
         }
-        let min = self
-            .fit_scale()
-            .min(32. / self.image[0].max(self.image[1]))
-            .max(0.00001);
+        if self.toggle_from.is_some() {
+            self.stop();
+        }
+        let min = self.minimum_scale();
         let previous = self.requested;
         self.requested = (previous * 2f64.powf(steps / 4.)).clamp(min, 64.);
         if (self.requested - 1.).abs() < 1e-7 {
@@ -176,9 +276,13 @@ impl View {
             scale = self.origin * (from / self.origin).powf(remaining);
         }
         self.zoom_to(scale, pointer);
+        if !self.animating() {
+            self.settle_wheel();
+        }
     }
 
     fn zoom_to(&mut self, scale: f64, pointer: [f64; 2]) {
+        self.reference = None;
         self.fit = false;
         let ratio = scale / self.pose.scale;
         for (i, p) in pointer.into_iter().enumerate() {
@@ -207,6 +311,28 @@ impl View {
             return;
         }
         let dt = now - prev;
+        if let Some(from) = self.toggle_from {
+            if dt >= TOGGLE_TIME {
+                self.pose = self.target;
+                self.stop();
+                return;
+            }
+            // Use elapsed time from the click. Ease out in log scale, but
+            // interpolate translation in scale space to keep the anchor fixed.
+            let t = dt.as_secs_f64() / TOGGLE_TIME.as_secs_f64();
+            let ease = t + t * t * (1. - t);
+            self.pose.scale = from.scale * (self.target.scale / from.scale).powf(ease);
+            let blend = if self.target.scale == from.scale {
+                ease
+            } else {
+                (self.pose.scale - from.scale) / (self.target.scale - from.scale)
+            };
+            self.pose.offset = std::array::from_fn(|i| {
+                from.offset[i] + (self.target.offset[i] - from.offset[i]) * blend
+            });
+            self.clamp();
+            return;
+        }
         let distance = (self.target.scale / self.pose.scale).ln();
         let seconds = dt.as_secs_f64();
         // Analytic solution of x'' + 2ωx' + ω²x = 0. Keep the incoming
@@ -225,7 +351,7 @@ impl View {
         {
             self.pose = self.target;
             self.clamp();
-            self.stop();
+            self.settle_wheel();
             return;
         }
         self.velocity = (speed + OMEGA * slope * seconds) * decay;
@@ -251,6 +377,187 @@ mod tests {
         v.reset(4000, 2000);
         v
     }
+
+    #[test]
+    fn a_locked_view_keeps_the_same_relative_subject_at_the_same_magnification() {
+        let mut v = View::default();
+        v.resize(900, 600);
+        v.reset(3600, 2400);
+        v.keep_view(5400, 3600);
+        assert!(v.fitted());
+        assert_eq!(v.scale(), 1. / 6.);
+        v.actual(v.center());
+        v.pan(-900., 600.);
+        let original = v.rect();
+        v.keep_view(2700, 1200);
+        assert_eq!(v.scale(), 1.);
+        assert_eq!(v.pose.offset, [-450., 200.]);
+        v.keep_view(5400, 3600);
+        assert_eq!(v.rect(), original);
+        v.fit();
+        v.toggle(v.center());
+        assert!(v.animating());
+        v.keep_view(5400, 3600);
+        assert!(!v.animating());
+        assert_eq!(v.scale(), 1.);
+    }
+
+    #[test]
+    fn animated_round_trip_keeps_zoom_anchor_and_fit_state() {
+        let mut v = camera();
+        let start = v.rect();
+        let point = [150., 275.];
+        v.wheel(2., point);
+        let target = v.target_rect();
+        let tick = v.tick.unwrap();
+        v.advance(tick + Duration::from_millis(32));
+        assert!(v.animating() && v.scale() > 0.25 && v.scale() < v.target_scale());
+        v.advance(tick + Duration::from_millis(250));
+        assert_eq!(v.rect(), target);
+        assert!(!v.animating());
+        v.wheel(-2., point);
+        v.advance(v.tick.unwrap() + Duration::from_millis(250));
+        assert!(v.fitted());
+        assert_eq!(v.rect(), start);
+        v.toggle(point);
+        let tick = v.tick.unwrap();
+        v.advance(tick + TOGGLE_TIME / 2);
+        assert!(v.animating() && v.scale() > 0.25 && v.scale() < 1.);
+        v.advance(tick + TOGGLE_TIME);
+        assert_eq!(v.scale(), 1.);
+        assert!(!v.animating() && !v.fitted());
+        v.toggle(point);
+        v.advance(v.tick.unwrap() + TOGGLE_TIME);
+        assert!(v.fitted() && !v.animating());
+        assert_eq!(v.rect(), start);
+    }
+
+    #[test]
+    fn passing_a_thumbnail_does_not_change_the_locked_framing() {
+        let mut v = camera();
+        v.pan(-175., 93.);
+        let start = v.rect();
+        v.keep_view(16, 16);
+        assert_eq!(v.scale(), 1.);
+        v.keep_view(4000, 2000);
+        assert_eq!(v.rect(), start);
+        assert_eq!(v.scale(), 0.25);
+        v.keep_view(16, 16);
+        v.turn(true);
+        v.keep_view(2000, 4000);
+        assert_eq!(v.pose.offset, [-93., -175.]);
+        v.pan(1., -1.);
+        v.keep_view(4000, 8000);
+        assert_eq!(v.pose.offset, [-184., -352.]);
+        v.keep_view(16, 16);
+        v.forget_reference();
+        v.keep_view(2000, 4000);
+        assert_eq!(v.scale(), 1.);
+    }
+
+    #[test]
+    fn four_turns_preserve_manual_focus_and_a_fitted_portrait_refits() {
+        let mut v = camera();
+        v.turn(true);
+        assert!(v.fitted());
+        assert_eq!(v.rect(), [325., 0., 675., 700.]);
+        v.turn(false);
+        v.actual(v.center());
+        v.pan(150., -101.);
+        let original = v.rect();
+        for _ in 0..4 {
+            let [x, y] = v.pose.offset;
+            v.turn(true);
+            assert_eq!(v.pose.offset, [-y, x]);
+            assert_eq!(v.scale(), 1.);
+            assert!(!v.animating());
+            assert_eq!(v.rect()[0].fract(), 0.);
+        }
+        assert_eq!(v.rect(), original);
+    }
+
+    #[test]
+    fn matching_raw_framing_retains_the_inspected_subject() {
+        let mut v = camera();
+        v.actual(v.center());
+        v.pan(83., 42.);
+        let old = v.rect();
+        v.change_source(1600, 800);
+        assert_eq!(v.rect(), old);
+        assert_eq!(v.scale(), 2.5);
+        v.change_source(4000, 2000);
+        assert_eq!(v.rect(), old);
+        v.change_source(3000, 2000);
+        assert!(v.fitted());
+    }
+
+    #[test]
+    fn equal_opposite_scroll_restores_fit_resizing_but_does_not_recenter_a_pan() {
+        for immediate in [true, false] {
+            let mut v = camera();
+            let anchor = [723., 261.];
+            v.wheel(2., anchor);
+            if !immediate {
+                v.advance(Instant::now() + Duration::from_secs(1));
+            }
+            v.wheel(-2., anchor);
+            v.advance(Instant::now() + Duration::from_secs(2));
+            assert!(v.fitted());
+            v.resize(800, 600);
+            assert_eq!(v.scale(), 0.2);
+            v.pan(1., 0.);
+            v.wheel(1., anchor);
+            v.wheel(-1., anchor);
+            assert!(!v.fitted());
+            assert_eq!(v.rect()[0], 1.);
+        }
+    }
+    #[test]
+    fn double_click_tracks_the_pointer_and_yields_to_the_wheel() {
+        let mut v = camera();
+        let pointer = [625., 300.];
+        let fit = v.rect();
+        v.toggle(pointer);
+        let start = v.tick.unwrap();
+        for ms in [2, 17, 55, 88, 109] {
+            v.advance(start + Duration::from_millis(ms));
+            let rect = v.rect();
+            assert!(v.scale() > 0.25 && v.scale() < 1.);
+            for i in 0..2 {
+                let point = (pointer[i] - f64::from(fit[i])) / 0.25;
+                assert!((f64::from(rect[i]) + point * v.scale() - pointer[i]).abs() < 0.001);
+            }
+        }
+        v.advance(start + TOGGLE_TIME);
+        assert!(!v.animating() && v.scale() == 1.);
+        v.toggle(pointer);
+        v.advance(v.tick.unwrap() + TOGGLE_TIME);
+        assert!(v.fitted() && v.rect() == fit);
+        v.toggle(pointer);
+        v.advance(v.tick.unwrap() + Duration::from_millis(40));
+        let shown = v.scale();
+        v.wheel(-1., pointer);
+        assert_eq!(v.scale(), shown);
+        assert!((v.target_scale() - shown * 2f64.powf(-0.25)).abs() < 1e-10);
+        v.actual(pointer);
+        assert!(!v.animating() && v.scale() == 1.);
+    }
+
+    #[test]
+    fn pan_can_interrupt_even_a_same_scale_return_to_fit() {
+        let mut v = camera();
+        v.reset(300, 200);
+        v.pan(80., 0.);
+        v.toggle(v.center());
+        v.advance(v.tick.unwrap() + Duration::from_millis(50));
+        let left = v.rect()[0];
+        assert!(left > 350. && left < 430.);
+        v.stop();
+        assert!(!v.fitted() && !v.animating());
+        v.pan(4., 0.);
+        assert!((v.rect()[0] - left - 4.).abs() < 0.001);
+    }
+
     #[test]
     fn elapsed_time_matches_across_refresh_rates() {
         let mut reference = None;
@@ -352,6 +659,33 @@ mod tests {
         }
         assert!(!v.animating());
     }
+    #[test]
+    fn actual_pixel_nudges_are_exact_across_zero_for_every_parity() {
+        for side in [1000, 1001] {
+            for photo in [999, 1000, 1001, 1002] {
+                let mut v = View::default();
+                v.resize(side, side + 1);
+                v.reset(photo, photo);
+                v.actual(v.center());
+                let start = v.rect();
+                for distance in [-1., 1., 1., -1.] {
+                    let old = v.rect();
+                    v.pan(distance, -distance);
+                    assert_eq!(
+                        v.rect(),
+                        [
+                            old[0] + distance as f32,
+                            old[1] - distance as f32,
+                            old[2] + distance as f32,
+                            old[3] - distance as f32
+                        ]
+                    );
+                }
+                assert_eq!(v.rect(), start);
+            }
+        }
+    }
+
     #[test]
     fn resize_fit_and_pixel_alignment() {
         let mut v = camera();

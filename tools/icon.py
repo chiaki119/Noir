@@ -5,14 +5,16 @@ from struct import pack
 from zlib import compress, crc32
 
 
-def sample(u, v):
+def sample(u, v, size):
     radius = hypot(max(abs(u) - .56, 0), max(abs(v) - .56, 0))
     if radius > .42:
         return None
-    if radius > .382:
+    # Preserve the rim and the diagonal gap in the small shell icons.
+    # Leave the original artwork at 48 px and above unchanged.
+    if radius > .42 - max(.038, 1.65 / size):
         return 73
     cut = u + v * .64
-    if hypot(u, v) > .67 or abs(cut) < .058:
+    if hypot(u, v) > .67 or abs(cut) < max(.058, 1.45 / size):
         return 7
     return 248 if cut < 0 else int(158 - 74 * v)
 
@@ -20,7 +22,7 @@ def sample(u, v):
 def pixel(s, x, y):
     values = [c for i in range(8) for j in range(8)
               if (c := sample((x + (i + .5) / 8) * 2 / s - 1,
-                              (y + (j + .5) / 8) * 2 / s - 1)) is not None]
+                              (y + (j + .5) / 8) * 2 / s - 1, s)) is not None]
     gray = sum(values) // max(len(values), 1)
     return bytes([gray, gray, gray, len(values) * 255 // 64])
 

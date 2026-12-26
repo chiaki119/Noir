@@ -2,11 +2,14 @@
 //!
 //! Two explicit, independent views of the same file. Only sensor data enters
 //! the developer. Only an embedded JPEG reaches Windows' JPEG decoder.
+mod embedded;
+mod region;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    decode::{Photo, Source, camera_jpeg},
+    decode::{self, Photo, Source, camera_jpeg},
+    detail::Delivery,
     lang::tr,
 };
 use flashraw::{
@@ -27,11 +30,20 @@ pub enum Mode {
 
 const MIB: u64 = 1 << 20;
 const MAX_INPUT: u64 = 512 * MIB;
+const READ_AHEAD: u64 = 96 * MIB;
 const MAX_PIXELS: u64 = 70_000_000;
 
 pub fn is_raw(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("arw") || e.eq_ignore_ascii_case("dng"))
+    path.extension().is_some_and(|e| {
+        ["arw", "dng", "raf"]
+            .iter()
+            .any(|s| e.eq_ignore_ascii_case(s))
+    })
+}
+
+pub fn may_prefetch(path: &Path, mode: Mode, bytes: u64) -> bool {
+    // Camera mode can seek directly to its JPEG, even on a huge sensor.
+    mode != Mode::Develop || bytes <= READ_AHEAD || !is_raw(path)
 }
 
 fn unsupported() -> String {
@@ -91,7 +103,7 @@ fn limits(available: u64, background: bool) -> Limits {
     Limits::default()
         .with_max_dimension(16_384)
         .with_max_samples(3 * MAX_PIXELS)
-        .with_max_output_pixels(MAX_PIXELS)
+        .with_max_output_pixels(decode::MAX_PIXELS)
         .with_max_memory(cap.min(headroom).min(2 * 1024 * MIB))
 }
 
@@ -103,7 +115,7 @@ fn read(
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     let size = meta.len();
-    let cap = if background { 96 * MIB } else { MAX_INPUT };
+    let cap = if background { READ_AHEAD } else { MAX_INPUT };
     if !meta.is_file() || size < 8 {
         return Err(damaged());
     }
@@ -153,14 +165,45 @@ pub fn load(
     viewport: (u32, u32),
     mode: Mode,
     token: &CancelToken,
+    mut delivery: Option<Delivery<'_>>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Photo, String> {
     let background = budget != usize::MAX;
+    let raf = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("raf"));
+    if raf && mode == Mode::Camera {
+        // RAF points directly at the camera's JPEG. A sensor read can be
+        // hundreds of megabytes and must never be necessary to review it.
+        let jpeg =
+            crate::raf::preview(path, available_memory(), cancelled).ok_or_else(no_preview)?;
+        return camera_jpeg(&jpeg, None, budget, viewport, delivery, cancelled)
+            .map_err(|_| no_preview());
+    }
+    if mode == Mode::Camera {
+        if let Some(photo) = embedded::camera(
+            path,
+            budget,
+            viewport,
+            delivery.as_mut().map(Delivery::reborrow),
+            cancelled,
+        ) {
+            return Ok(photo);
+        }
+        if cancelled() {
+            return Err(String::new());
+        }
+    }
     let bytes = read(path, background, cancelled)?;
     if cancelled() {
         return Err(String::new());
     }
-    if !matches!(bytes.get(..4), Some(b"II*\0" | b"MM\0*")) {
+    let valid_header = if raf {
+        bytes.starts_with(crate::raf::MAGIC)
+    } else {
+        matches!(bytes.get(..4), Some(b"II*\0" | b"MM\0*"))
+    };
+    if !valid_header {
         return Err(damaged());
     }
     let limits = limits(available_memory(), background);
@@ -168,15 +211,22 @@ pub fn load(
     let arw = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("arw"));
-    if raw.format() != if arw { RawFormat::Arw } else { RawFormat::Dng } {
+    let format = if arw {
+        RawFormat::Arw
+    } else if raf {
+        RawFormat::Raf
+    } else {
+        RawFormat::Dng
+    };
+    if raw.format() != format {
         return Err(damaged());
     }
     if cancelled() {
         return Err(String::new());
     }
     match mode {
-        Mode::Camera => camera(&raw, budget, viewport, cancelled),
-        Mode::Develop => develop(&raw, budget, viewport, limits, token),
+        Mode::Camera => camera(&raw, budget, viewport, delivery, cancelled),
+        Mode::Develop => develop(&raw, budget, viewport, limits, token, delivery),
     }
 }
 
@@ -192,12 +242,7 @@ fn fit((w, h): (u32, u32), (vw, vh): (u32, u32)) -> f64 {
     (vw as f64 / w as f64).min(vh as f64 / h as f64)
 }
 
-fn camera(
-    raw: &FlashRaw<'_>,
-    budget: usize,
-    viewport: (u32, u32),
-    cancelled: &mut dyn FnMut() -> bool,
-) -> Result<Photo, String> {
+fn choose(previews: &[PreviewInfo], viewport: (u32, u32)) -> Option<(&PreviewInfo, &PreviewInfo)> {
     let valid = |p: &&PreviewInfo| {
         p.encoding == PreviewEncoding::Jpeg
             && p.length > 0
@@ -208,8 +253,8 @@ fn camera(
     };
     let size = |p: &PreviewInfo| oriented(p.width, p.height, p.orientation);
     let area = |p: &&PreviewInfo| u64::from(p.width) * u64::from(p.height);
-    let mut previews = raw.previews().iter().filter(valid);
-    let largest = previews.clone().max_by_key(area).ok_or_else(no_preview)?;
+    let mut previews = previews.iter().filter(valid);
+    let largest = previews.clone().max_by_key(area)?;
     let (ow, oh) = size(largest);
     let ratio = fit((ow, oh), viewport);
     // Use a second embedded JPEG at fit when it has the same framing.
@@ -223,6 +268,18 @@ fn camera(
         })
         .min_by_key(area)
         .unwrap_or(largest);
+    Some((preview, largest))
+}
+
+fn camera(
+    raw: &FlashRaw<'_>,
+    budget: usize,
+    viewport: (u32, u32),
+    mut delivery: Option<Delivery<'_>>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Photo, String> {
+    let (preview, largest) = choose(raw.previews(), viewport).ok_or_else(no_preview)?;
+    let original = oriented(largest.width, largest.height, largest.orientation);
     // A damaged intermediate JPEG needn't rule out a valid larger one.
     // Never substitute a thumbnail or a sensor render for a requested JPEG.
     for candidate in std::iter::once(preview).chain((preview != largest).then_some(largest)) {
@@ -233,14 +290,17 @@ fn camera(
             && bytes.starts_with(&[0xff, 0xd8, 0xff])
             && let Ok(mut photo) = camera_jpeg(
                 bytes,
-                (candidate.width, candidate.height),
-                candidate.orientation.exif(),
+                Some((
+                    (candidate.width, candidate.height),
+                    candidate.orientation.exif(),
+                )),
                 budget,
                 viewport,
+                delivery.as_mut().map(Delivery::reborrow),
                 cancelled,
             )
         {
-            photo.original = (ow, oh);
+            photo.original = original;
             return Ok(photo);
         }
     }
@@ -276,6 +336,13 @@ fn supported(raw: &FlashRaw<'_>) -> bool {
                 _ => false,
             }
         }
+        RawFormat::Raf => {
+            bayer
+                && meta.make.trim().eq_ignore_ascii_case("FUJIFILM")
+                && meta.model.trim() == "GFX100S"
+                && info.color_matrices.source == ColorSource::CameraDb
+                && info.compression == FujiCompressed
+        }
         RawFormat::Dng => {
             let model = meta.model.trim();
             bayer
@@ -297,6 +364,7 @@ fn develop(
     viewport: (u32, u32),
     limits: Limits,
     token: &CancelToken,
+    delivery: Option<Delivery<'_>>,
 ) -> Result<Photo, String> {
     if !supported(raw) {
         return Err(unsupported());
@@ -304,22 +372,87 @@ fn develop(
     let info = raw.frame_info();
     let original = oriented(info.crop.width, info.crop.height, info.orientation);
     let (w, h) = original;
-    if !(1..=MAX_PIXELS).contains(&(u64::from(w) * u64::from(h))) {
+    let max_pixels = if raw.format() == RawFormat::Raf {
+        decode::MAX_PIXELS
+    } else {
+        MAX_PIXELS
+    };
+    if !(1..=max_pixels).contains(&(u64::from(w) * u64::from(h))) {
         return Err(damaged());
     }
     let ratio = fit(original, viewport);
-    let half = info.cpp == 1 && ratio > 0.0 && ratio <= 0.40;
-    let size = if half {
-        (w.div_ceil(2), h.div_ceil(2))
-    } else {
-        original
-    };
+    // HalfSize works in complete Bayer pairs. A crop with an odd edge
+    // would lose its last column or row when switching to 1:1.
+    let half = info.cpp == 1 && (w | h) & 1 == 0 && ratio > 0.0 && ratio <= 0.40;
+    let size = if half { (w / 2, h / 2) } else { original };
     let background = budget != usize::MAX;
     let bytes = size.0 as usize * size.1 as usize * 4;
     if bytes > budget || (background && !half) {
         return Err(memory());
     }
-    let cap = if background { 4 } else { 8 };
+    let options = options(raw, half, limits, token, background);
+    if raw.estimated_memory(&options) > limits.max_memory.unwrap_or(u64::MAX) {
+        return Err(memory());
+    }
+    if !half
+        && !background
+        && let Some(d) = delivery
+        && let Some(rect) = d.area.region(original)
+        && let Some(crop) = region::develop(raw, &options, rect)
+        && let Some(part) = d.area.with_photo(crop)
+    {
+        (d.send)(part);
+    }
+    if token.is_cancelled() {
+        return Err(String::new());
+    }
+    let frame = raw.decode(options).map_err(|_| damaged())?;
+    if frame.source != FrameSource::Sensor
+        || frame.is_incomplete()
+        || !frame.warnings().is_empty()
+        || (frame.width, frame.height) != size
+    {
+        return Err(damaged());
+    }
+    let RawPixelData::U8(mut pixels) = frame.data else {
+        return Err(damaged());
+    };
+    if pixels.len() != bytes {
+        return Err(damaged());
+    }
+    // Opaque sRGB RGBA -> premultiplied BGRA. Keep one full raster.
+    for chunk in pixels.chunks_mut(4 * 1024 * 1024) {
+        if token.is_cancelled() {
+            return Err(String::new());
+        }
+        for px in chunk.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+    }
+    Ok(Photo {
+        source: Source::Sensor,
+        width: size.0,
+        height: size.1,
+        pixels,
+        original,
+    })
+}
+
+fn options(
+    raw: &FlashRaw<'_>,
+    half: bool,
+    limits: Limits,
+    token: &CancelToken,
+    background: bool,
+) -> DecodeOptions {
+    let info = raw.frame_info();
+    let cap = if cfg!(test) {
+        2
+    } else if background {
+        4
+    } else {
+        8
+    };
     let threads = thread::available_parallelism()
         .map_or(1, usize::from)
         .min(cap);
@@ -354,37 +487,5 @@ fn develop(
             options.lens_correction = Some(lens);
         }
     }
-    if raw.estimated_memory(&options) > limits.max_memory.unwrap_or(u64::MAX) {
-        return Err(memory());
-    }
-    let frame = raw.decode(options).map_err(|_| damaged())?;
-    if frame.source != FrameSource::Sensor
-        || frame.is_incomplete()
-        || !frame.warnings().is_empty()
-        || (frame.width, frame.height) != size
-    {
-        return Err(damaged());
-    }
-    let RawPixelData::U8(mut pixels) = frame.data else {
-        return Err(damaged());
-    };
-    if pixels.len() != bytes {
-        return Err(damaged());
-    }
-    // Opaque sRGB RGBA -> premultiplied BGRA. Keep one full raster.
-    for chunk in pixels.chunks_mut(4 * 1024 * 1024) {
-        if token.is_cancelled() {
-            return Err(String::new());
-        }
-        for px in chunk.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
-    }
-    Ok(Photo {
-        source: Source::Sensor,
-        width: size.0,
-        height: size.1,
-        pixels,
-        original,
-    })
+    options
 }

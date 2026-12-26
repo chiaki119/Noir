@@ -1,6 +1,12 @@
 //! WIC stays on the decode thread. Only tightly packed, oriented pixels cross
 //! the worker boundary. Callers initialize COM for the lifetime of that thread.
+mod overview;
+mod peek;
+#[cfg(test)]
+mod real_checks;
+
 use crate::{
+    detail::Delivery,
     lang::tr,
     raw::{self, Mode},
 };
@@ -18,6 +24,7 @@ use windows::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Raster,
+    Gif { index: u32, count: u32 },
     Sensor,
     Camera,
 }
@@ -40,6 +47,43 @@ impl Photo {
 
     pub fn is_preview(&self) -> bool {
         self.canvas_size() != (self.width, self.height)
+    }
+
+    pub fn half_canvas(&self) -> Option<(u32, u32)> {
+        if (self.width, self.height) == self.original {
+            return None;
+        }
+        let (w, h) = self.canvas_size();
+        ((w.div_ceil(2), h.div_ceil(2)) == (self.width, self.height)
+            && (w, h) != (self.width, self.height))
+            .then_some((w, h))
+    }
+
+    // Compact the oriented, color-managed pixels without reopening the file.
+    // Keep whole 2x2 groups in one strip, including the final odd row.
+    pub fn overview(&self, mut cancelled: impl FnMut() -> bool) -> Option<Self> {
+        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(width as usize * height as usize * 4)
+            .ok()?;
+        let pitch = self.width as usize * 4;
+        let mut strip = Vec::new();
+        for rows in self.pixels.chunks(pitch * 64) {
+            if cancelled() {
+                return None;
+            }
+            let n = rows.len() / pitch;
+            half(rows, self.width as usize, n, pitch, &mut strip).ok()?;
+            pixels.extend_from_slice(&strip[..n.div_ceil(2) * width as usize * 4]);
+        }
+        Some(Self {
+            source: self.source,
+            width,
+            height,
+            original: self.original,
+            pixels,
+        })
     }
 
     pub fn needs_detail(&self, scale: f64) -> bool {
@@ -77,13 +121,14 @@ fn load_cancellable(
         viewport,
         Mode::Develop,
         &CancelToken::new(),
+        None,
         cancelled,
     )
 }
 
 pub const FORMATS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "dib", "tif", "tiff", "gif", "ico", "wdp", "jxr",
-    "hdp", "webp", "heic", "heif", "avif", "arw", "dng",
+    "hdp", "webp", "heic", "heif", "avif", "arw", "dng", "raf",
 ];
 
 pub fn supported(path: &Path) -> bool {
@@ -100,6 +145,7 @@ pub fn load(
     viewport: (u32, u32),
     mode: Mode,
     token: &CancelToken,
+    delivery: Option<Delivery<'_>>,
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<Photo, String> {
     if !supported(path) {
@@ -108,9 +154,17 @@ pub fn load(
     // A malformed file must not permanently stop the sole decoding worker.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if raw::is_raw(path) {
-            raw::load(path, budget, viewport, mode, token, &mut cancelled)
+            raw::load(
+                path,
+                budget,
+                viewport,
+                mode,
+                token,
+                delivery,
+                &mut cancelled,
+            )
         } else {
-            decode(path, budget, viewport, &mut cancelled).map_err(message)
+            decode(path, budget, viewport, delivery, &mut cancelled).map_err(message)
         }
     }))
     .unwrap_or_else(|_| Err(tr("Could not decode this file", "无法解码此文件").into()))
@@ -142,7 +196,8 @@ fn message(err: Error) -> String {
     }
 }
 
-const MAX_PIXELS: u64 = 384 * 1024 * 1024 / 4;
+// 400 MiB accommodates the 11648 × 8736 GFX100S raster at true 1:1.
+pub const MAX_PIXELS: u64 = 400 * 1024 * 1024 / 4;
 const MAX_EDGE: u32 = 32_768;
 
 fn raster_size(w: u32, h: u32) -> WinResult<(u32, u32)> {
@@ -213,6 +268,7 @@ fn decode(
     path: &Path,
     budget: usize,
     viewport: (u32, u32),
+    delivery: Option<Delivery<'_>>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> WinResult<Photo> {
     // SAFETY: all WIC objects are local to the initialized apartment. The file
@@ -235,6 +291,22 @@ fn decode(
             WICDecodeMetadataCacheOnDemand,
         )?;
         let container = decoder.GetContainerFormat()?;
+        let kind = if container == GUID_ContainerFormatGif {
+            let count = decoder.GetFrameCount().unwrap_or(1);
+            let source = if count > 1 {
+                Source::Gif { index: 1, count }
+            } else {
+                Source::Raster
+            };
+            if let Some(result) = crate::gif::still(&decoder, budget, cancelled) {
+                let mut photo = result?;
+                photo.source = source;
+                return Ok(photo);
+            }
+            source
+        } else {
+            Source::Raster
+        };
         let mut frame = decoder.GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
@@ -253,7 +325,7 @@ fn decode(
             }
         }
         let orientation = if container == GUID_ContainerFormatPng {
-            png_orientation(path).unwrap_or_else(|| orientation(&frame))
+            crate::photo::png_orientation(path).unwrap_or_else(|| orientation(&frame))
         } else {
             orientation(&frame)
         };
@@ -262,11 +334,25 @@ fn decode(
             &frame,
             Raster {
                 size: (w, h),
-                jpeg: container == GUID_ContainerFormatJpeg,
+                sampling: if container == GUID_ContainerFormatJpeg {
+                    Sampling::Jpeg
+                } else if [
+                    GUID_ContainerFormatPng,
+                    GUID_ContainerFormatTiff,
+                    GUID_ContainerFormatBmp,
+                ]
+                .contains(&container)
+                {
+                    Sampling::Strips
+                } else {
+                    Sampling::Native
+                },
+                kind,
                 orientation,
             },
             budget,
             viewport,
+            delivery,
             cancelled,
         )
     }
@@ -276,13 +362,13 @@ fn decode(
 // container stream, codec discovery or filename is available to it.
 pub fn camera_jpeg(
     bytes: &[u8],
-    expected: (u32, u32),
-    orientation: u32,
+    expected: Option<((u32, u32), u32)>,
     budget: usize,
     viewport: (u32, u32),
+    delivery: Option<Delivery<'_>>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<Photo, String> {
-    let mut read = || -> WinResult<Photo> {
+    let read = || -> WinResult<Photo> {
         // SAFETY: both the borrowed JPEG and its stream outlive the decoder
         // and frame. No COM object escapes this worker's apartment.
         unsafe {
@@ -296,7 +382,14 @@ pub fn camera_jpeg(
             let frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0, 0);
             frame.GetSize(&mut w, &mut h)?;
-            if expected != (w, h) || !(1..=8).contains(&orientation) {
+            // TIFF-based RAW containers supply their own orientation. RAF
+            // embeds a complete Exif JPEG with its own orientation tag.
+            let orientation = match expected {
+                Some((size, tag @ 1..=8)) if size == (w, h) => tag,
+                None => orientation(&frame),
+                _ => return Err(WINCODEC_ERR_BADIMAGE.into()),
+            };
+            if !(480..=16_384).contains(&w.max(h)) || u64::from(w) * u64::from(h) > MAX_PIXELS {
                 return Err(WINCODEC_ERR_BADIMAGE.into());
             }
             read_frame(
@@ -304,23 +397,40 @@ pub fn camera_jpeg(
                 &frame,
                 Raster {
                     size: (w, h),
-                    jpeg: true,
+                    sampling: Sampling::Jpeg,
+                    kind: Source::Camera,
                     orientation,
                 },
                 budget,
                 viewport,
+                delivery,
                 cancelled,
             )
         }
     };
-    let mut photo = read().map_err(message)?;
-    photo.source = Source::Camera;
-    Ok(photo)
+    read().map_err(message)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sampling {
+    Native,
+    Jpeg,
+    Strips,
+}
+
+fn reduce_at_fit((w, h): (u32, u32), (vw, vh): (u32, u32)) -> bool {
+    // Match the idle-compaction threshold. Both passes use exactly the
+    // renderer's premultiplied 2 × 2 average, after orientation and color.
+    vw != 0
+        && vh != 0
+        && u64::from(w) * u64::from(h) >= 16_000_000
+        && (vw as f64 / w as f64).min(vh as f64 / h as f64) <= 0.345
 }
 
 struct Raster {
     size: (u32, u32),
-    jpeg: bool,
+    sampling: Sampling,
+    kind: Source,
     orientation: u32,
 }
 
@@ -329,11 +439,13 @@ fn read_frame(
     frame: &IWICBitmapFrameDecode,
     Raster {
         size: (w, h),
-        jpeg,
+        sampling,
+        kind,
         orientation,
     }: Raster,
     budget: usize,
     viewport: (u32, u32),
+    delivery: Option<Delivery<'_>>,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> WinResult<Photo> {
     let canvas = raster_size(w, h)?;
@@ -343,13 +455,23 @@ fn read_frame(
     // SAFETY: COM state, frame and transformations remain worker-local.
     unsafe {
         let oriented = |x, y| if orientation >= 5 { (y, x) } else { (x, y) };
+        let jpeg = sampling == Sampling::Jpeg;
+        let reduce = sampling == Sampling::Strips
+            && canvas == (w, h)
+            && reduce_at_fit(oriented(w, h), viewport);
         let (width, height) = if jpeg {
             jpeg_size((w, h), canvas, oriented(viewport.0, viewport.1))
         } else {
             canvas
         };
-        let bytes = width as usize * height as usize * 4;
+        let output = if reduce {
+            (width.div_ceil(2), height.div_ceil(2))
+        } else {
+            (width, height)
+        };
+        let bytes = output.0 as usize * output.1 as usize * 4;
         if bytes > budget
+            || (reduce && budget - bytes < 5 << 20)
             || (budget != usize::MAX && jpeg && jpeg_scratch(frame) > (budget - bytes) as u64)
         {
             return Err(E_OUTOFMEMORY.into());
@@ -360,26 +482,115 @@ fn read_frame(
             scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
             source = scaler.into();
         }
-        let mut pixels = buffer(bytes)?;
+        let rgb = to_srgb(factory, frame, &source);
+        // Don't publish provisional pixels on a path that might need the
+        // color-transform fallback. An oversized canvas uses its usual scaler.
+        let mut delivery =
+            delivery.filter(|_| sampling != Sampling::Native && (w, h) == output && rgb.is_none());
+        if let Some(d) = delivery.as_mut().filter(|d| d.only) {
+            let premul = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)?;
+            if let Some(mut detail) = peek::read(&premul, (w, h), orientation, d.area, cancelled)? {
+                detail.photo.source = kind;
+                (d.send)(detail);
+                return Err(E_ABORT.into());
+            }
+        }
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(bytes)
+            .map_err(|_| Error::from(E_OUTOFMEMORY))?;
+        let mut early = delivery
+            .filter(|d| !d.only)
+            .and_then(|d| d.area.ready_row(w, h, orientation).map(|row| (row, d)));
         let mut read = |src: &IWICBitmapSource| {
             let premul = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, src)?;
-            copy_oriented(&premul, width, height, orientation, &mut pixels, cancelled)
+            if reduce {
+                return overview::read(&premul, width, height, orientation, &mut pixels, cancelled);
+            }
+            copy_oriented(
+                &premul,
+                width,
+                height,
+                orientation,
+                &mut pixels,
+                cancelled,
+                &mut |rows, data| {
+                    if early.as_ref().is_some_and(|(needed, _)| rows >= *needed)
+                        && let Some((_, delivery)) = early.take()
+                        && let Some(mut crop) = delivery.area.extract(data, orientation)
+                    {
+                        crop.photo.source = kind;
+                        (delivery.send)(crop);
+                    }
+                },
+            )
         };
         // A broken embedded profile must not prevent an otherwise valid photo
         // from opening. Some codecs defer errors until the first CopyPixels.
-        match to_srgb(factory, frame, &source).map(|rgb| read(&rgb)) {
+        match rgb.as_ref().map(&mut read) {
             Some(Ok(())) => (),
             Some(Err(e)) if e.code() == E_ABORT => return Err(e),
             _ => read(&source)?,
         }
-        let (width, height) = oriented(width, height);
+        let (width, height) = oriented(output.0, output.1);
         Ok(Photo {
-            source: Source::Raster,
+            source: kind,
             width,
             height,
             pixels,
             original: oriented(w, h),
         })
+    }
+}
+
+// Exact 2x2 average on premultiplied pixels. Replicate odd edges.
+pub(crate) fn half(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    output: &mut Vec<u8>,
+) -> WinResult<()> {
+    let count = width.div_ceil(2) * height.div_ceil(2) * 4;
+    if output.len() < count {
+        output
+            .try_reserve_exact(count - output.len())
+            .map_err(|_| E_OUTOFMEMORY)?;
+        output.resize(count, 0);
+    }
+    let stride = width * 4;
+    for (y, dest) in output[..count]
+        .chunks_exact_mut(width.div_ceil(2) * 4)
+        .enumerate()
+    {
+        let top = &input[y * 2 * pitch..][..stride];
+        let bottom = &input[(y * 2 + 1).min(height - 1) * pitch..][..stride];
+        combine(top, bottom, dest);
+        if width % 2 == 1 {
+            let tail = dest.len() - 4;
+            for ch in 0..4 {
+                dest[tail + ch] =
+                    ((top[stride - 4 + ch] as u16 + bottom[stride - 4 + ch] as u16 + 1) >> 1) as u8
+            }
+        }
+    }
+    Ok(())
+}
+
+// Keep the hot inner loop small enough for LLVM to vectorize.
+#[inline(never)]
+fn combine(top: &[u8], bottom: &[u8], dest: &mut [u8]) {
+    for ((a, b), d) in top
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(bottom.as_chunks::<8>().0.iter())
+        .zip(dest.as_chunks_mut::<4>().0.iter_mut())
+    {
+        for ch in 0..4 {
+            d[ch] = ((a[ch] as u16 + b[ch] as u16 + a[ch + 4] as u16 + b[ch + 4] as u16 + 2) >> 2)
+                as u8;
+        }
     }
 }
 
@@ -414,65 +625,6 @@ fn orientation(frame: &IWICBitmapFrameDecode) -> u32 {
         }
     }
     1
-}
-
-/// The Windows PNG codec doesn't expose eXIf via IWICMetadataQueryReader.
-/// Inspect only pre-IDAT metadata, with hard limits on chunks and bytes.
-fn png_orientation(path: &Path) -> Option<u32> {
-    use std::io::{BufReader, Read};
-    let mut file = BufReader::new(std::fs::File::open(path).ok()?);
-    file.seek_relative(8).ok()?; // WIC has already identified the PNG signature.
-    for _ in 0..128 {
-        let mut header = [0; 8];
-        file.read_exact(&mut header).ok()?;
-        let len = u32::from_be_bytes(header[..4].try_into().ok()?);
-        match &header[4..] {
-            b"IDAT" | b"IEND" => return None,
-            b"eXIf" => {
-                let mut exif = vec![0; len.min(65_536) as usize];
-                file.read_exact(&mut exif).ok()?;
-                return ifd_orientation(&exif);
-            }
-            _ => file.seek_relative(i64::from(len) + 4).ok()?, // payload + CRC
-        }
-    }
-    None
-}
-
-/// Read just the single SHORT in IFD0. Never follow nested TIFF offsets.
-fn ifd_orientation(data: &[u8]) -> Option<u32> {
-    let little = match data.get(..4)? {
-        b"II*\0" => true,
-        b"MM\0*" => false,
-        _ => return None,
-    };
-    let short = |b| {
-        if little {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        }
-    };
-    let long = |b| {
-        if little {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        }
-    };
-    let offset = long(data.get(4..8)?.try_into().ok()?) as usize;
-    let ifd = data.get(offset..)?;
-    let count = short(ifd.get(..2)?.try_into().ok()?);
-    for entry in ifd[2..].as_chunks::<12>().0.iter().take(count as usize) {
-        if short([entry[0], entry[1]]) == 274
-            && short([entry[2], entry[3]]) == 3
-            && long(entry[4..8].try_into().ok()?) == 1
-        {
-            let value = short([entry[8], entry[9]]);
-            return (1..=8).contains(&value).then_some(value.into());
-        }
-    }
-    None
 }
 
 /// The same sRGB profile is often embedded verbatim by Windows applications.
@@ -578,41 +730,73 @@ fn copy_oriented(
     w: u32,
     h: u32,
     tag: u32,
-    pixels: &mut [u8],
+    pixels: &mut Vec<u8>,
     cancelled: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(u32, &[u8]),
 ) -> WinResult<()> {
+    const BLOCK: usize = 4 * 1024 * 1024;
+    const STRIP: usize = 32; // At most 4 MiB even at MAX_EDGE.
+    let mut check = || -> WinResult<()> {
+        if cancelled() {
+            return Err(E_ABORT.into());
+        }
+        Ok(())
+    };
     // SAFETY: validated dimensions bound every rectangle and stride. Each
     // CopyPixels receives a full destination slice for exactly those rows.
     if tag <= 4 {
         // Bounded strips let a newer selection preempt a long JPEG/PNG load.
-        let stride = w as usize * 4;
-        let rows = 128.min(4 * 1024 * 1024 / stride);
-        for (i, bytes) in pixels.chunks_mut(rows * stride).enumerate() {
-            if cancelled() {
-                return Err(E_ABORT.into());
-            }
+        let width = w as usize;
+        let stride = width * 4;
+        let rows = 128.min(BLOCK / stride);
+        pixels.clear();
+        for y in (0..h as usize).step_by(rows) {
+            check()?;
+            // Commit memory only as rows are decoded. Cancelling a quick
+            // look no longer has to wait for a full-size buffer to be zeroed.
+            let end = (y + rows).min(h as usize);
+            pixels.resize(end * stride, 0);
             let rect = WICRect {
                 X: 0,
-                Y: (i * rows) as i32,
+                Y: y as i32,
                 Width: w as i32,
-                Height: (bytes.len() / stride) as i32,
+                Height: (end - y) as i32,
             };
-            unsafe { source.CopyPixels(&rect, w * 4, bytes)? };
+            unsafe { source.CopyPixels(&rect, w * 4, &mut pixels[y * stride..])? };
+            progress(end as u32, pixels);
         }
+        // Progress consumes unflipped strips. Keep the final in-place
+        // orientation work just as interruptible as CopyPixels.
         let (px, _) = pixels.as_chunks_mut::<4>();
         match tag {
-            2 => px
-                .chunks_exact_mut(w as usize)
-                .for_each(|row| row.reverse()),
-            3 => px.reverse(),
-            4 => {
-                let width = w as usize;
+            2 => {
+                for strip in px.chunks_mut(width * rows) {
+                    check()?;
+                    for row in strip.chunks_exact_mut(width) {
+                        row.reverse();
+                    }
+                }
+            }
+            3 | 4 => {
                 let (top, bottom) = px.split_at_mut((h / 2) as usize * width);
-                for (a, b) in top
+                for (i, (a, b)) in top
                     .chunks_exact_mut(width)
-                    .zip(bottom.chunks_exact_mut(width).rev())
+                    .zip(bottom.rchunks_exact_mut(width))
+                    .enumerate()
                 {
-                    a.swap_with_slice(b);
+                    if i % (STRIP / 2) == 0 {
+                        check()?;
+                    }
+                    if tag == 3 {
+                        for (p, q) in a.iter_mut().zip(b.iter_mut().rev()) {
+                            std::mem::swap(p, q);
+                        }
+                    } else {
+                        a.swap_with_slice(b);
+                    }
+                }
+                if tag == 3 && h % 2 == 1 {
+                    bottom[..width].reverse();
                 }
             }
             _ => {}
@@ -621,13 +805,17 @@ fn copy_oriented(
     }
     // Rotating the WIC source directly can repeatedly decode the same rows.
     // Read consecutive strips once instead, using at most 4 MiB of scratch.
-    const STRIP: usize = 32;
+    // Transposed strips touch every output row. Commit the pre-reserved
+    // raster in blocks so a cancelled load never has to zero all 400 MiB.
+    let len = w as usize * h as usize * 4;
+    pixels.truncate(len);
+    while pixels.len() < len {
+        check()?;
+        pixels.resize((pixels.len() + BLOCK).min(len), 0);
+    }
     let mut scratch = buffer(w as usize * 4 * STRIP.min(h as usize))?;
-    let (out, _) = pixels.as_chunks_mut::<4>();
     for y in (0..h as usize).step_by(STRIP) {
-        if cancelled() {
-            return Err(E_ABORT.into());
-        }
+        check()?;
         let rows = STRIP.min(h as usize - y);
         let rect = WICRect {
             X: 0,
@@ -643,6 +831,7 @@ fn copy_oriented(
         } else {
             y
         };
+        let (out, _) = pixels.as_chunks_mut::<4>();
         for (row, dst) in out.chunks_exact_mut(h as usize).enumerate() {
             let x = if matches!(tag, 7 | 8) {
                 w as usize - 1 - row
@@ -659,6 +848,7 @@ fn copy_oriented(
                 *p = strip[sy * w as usize + x];
             }
         }
+        progress((y + rows) as u32, pixels);
     }
     Ok(())
 }
@@ -682,8 +872,94 @@ mod tests {
     }
 
     #[test]
+    fn compacted_odd_strips_match_rendered_pixels_and_cancel_cleanly() {
+        let source = Photo {
+            width: 105,
+            height: 131,
+            original: (105, 131),
+            source: Source::Sensor,
+            pixels: (0..105 * 131 * 4).map(|x| x as u8).collect(),
+        };
+        let mut n = 0;
+        assert!(
+            source
+                .overview(|| {
+                    n += 1;
+                    n == 2
+                })
+                .is_none()
+        );
+        let small = source.overview(|| false).unwrap();
+        let mut reference = Vec::new();
+        half(&source.pixels, 105, 131, 105 * 4, &mut reference).unwrap();
+        assert_eq!(small.pixels, reference);
+        assert_eq!(small.original, source.original);
+        assert_eq!(small.source, Source::Sensor);
+        assert_eq!((small.width, small.height), (53, 66));
+        assert!(!small.needs_detail(0.34) && small.needs_detail(1.0));
+    }
+
+    #[test]
+    fn complete_early_region_matches_the_final_pixels_for_every_orientation() {
+        let _apartment = Apartment::new();
+        let (w, h) = (541, 613);
+        let input: Vec<_> = (0..w * h)
+            .flat_map(|i| [i as u8, (i / w) as u8, 53, 255])
+            .collect();
+        let bitmap = unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            factory
+                .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &input)
+                .unwrap()
+        };
+        for tag in 1..=8 {
+            let (x, y) = if tag < 5 { (w, h) } else { (h, w) };
+            let area = crate::detail::Area::visible(
+                (x, y),
+                [-171., -211., x as f32 - 171., y as f32 - 211.],
+                [121, 99],
+            )
+            .unwrap();
+            let needed = area.ready_row(w, h, tag).unwrap();
+            let mut crop = None;
+            let mut full = vec![];
+            copy_oriented(
+                &bitmap,
+                w,
+                h,
+                tag,
+                &mut full,
+                &mut || false,
+                &mut |n, data| {
+                    if n >= needed && crop.is_none() {
+                        assert!(n < h);
+                        crop = area.extract(data, tag);
+                    }
+                },
+            )
+            .unwrap();
+            let early = crop.unwrap().photo;
+            assert_eq!((early.width, early.height), (185, 163));
+            for (j, row) in early
+                .pixels
+                .chunks_exact(early.width as usize * 4)
+                .enumerate()
+            {
+                let start = ((179 + j) * x as usize + 139) * 4;
+                assert_eq!(
+                    row,
+                    &full[start..start + row.len()],
+                    "orientation {tag} at row {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bounded_rasters_preserve_normal_photos_and_handle_extremes() {
         assert_eq!(raster_size(9504, 6336).unwrap(), (9504, 6336));
+        assert_eq!(raster_size(11648, 8736).unwrap(), (11648, 8736));
         assert_eq!(raster_size(131_072, 1).unwrap(), (32_768, 1));
         for (w, h) in [(13_000, 8_800), (22_000, 22_000), (65_000, 7_800)] {
             let (x, y) = raster_size(w, h).unwrap();
@@ -723,6 +999,17 @@ mod tests {
     }
 
     #[test]
+    fn large_lossless_rasters_use_overviews_only_for_wide_views() {
+        assert!(reduce_at_fit((6000, 4000), (1650, 1107)));
+        assert!(reduce_at_fit((4000, 6000), (1700, 1200)));
+        assert!(!reduce_at_fit((3999, 4000), (100, 100)));
+        assert!(reduce_at_fit((4000, 4000), (1380, 1380)));
+        assert!(!reduce_at_fit((4000, 4000), (1381, 1381)));
+        assert!(!reduce_at_fit((9504, 6336), (0, 0)));
+        assert!(!reduce_at_fit((9504, 6336), (1300, 0)));
+    }
+
+    #[test]
     fn jpeg_levels_oversample_the_fitted_view_in_both_axes() {
         let size = |(w, h), view| jpeg_size((w, h), raster_size(w, h).unwrap(), view);
         let source = (6000, 4000);
@@ -756,6 +1043,7 @@ mod tests {
 
     #[test]
     fn ifd_accepts_both_byte_orders_and_rejects_truncation() {
+        use crate::photo::ifd_orientation;
         let little = b"II*\x00\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
         let big = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x07\0\0";
         assert_eq!(ifd_orientation(little), Some(6));
@@ -784,7 +1072,16 @@ mod tests {
         };
         for tag in 1..=8 {
             let mut output = vec![0; original.len()];
-            copy_oriented(&bitmap, w, h, tag, &mut output, &mut || false).unwrap();
+            copy_oriented(
+                &bitmap,
+                w,
+                h,
+                tag,
+                &mut output,
+                &mut || false,
+                &mut |_, _| {},
+            )
+            .unwrap();
             let width = if tag <= 4 { w } else { h };
             for y in 0..h {
                 for x in 0..w {
@@ -810,12 +1107,76 @@ mod tests {
         }
         let mut output = vec![0; original.len()];
         let mut seen = 0;
-        let cancelled = copy_oriented(&bitmap, w, h, 6, &mut output, &mut || {
-            seen += 1;
-            seen == 2
-        });
+        let cancelled = copy_oriented(
+            &bitmap,
+            w,
+            h,
+            6,
+            &mut output,
+            &mut || {
+                seen += 1;
+                seen == 2
+            },
+            &mut |_, _| {},
+        );
         assert_eq!(cancelled.unwrap_err().code(), E_ABORT);
         assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn cancellation_interrupts_orientation_setup_and_final_flips() {
+        let _apartment = Apartment::new();
+        // Just over one 4 MiB block, with an odd middle scanline.
+        let (w, h) = (1024, 1025);
+        let input = vec![0; (w * h * 4) as usize];
+        let bitmap = unsafe {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            factory
+                .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &input)
+                .unwrap()
+        };
+        let mut output = Vec::with_capacity(input.len());
+        for tag in 5..=8 {
+            for stop in [1, 2] {
+                output.clear();
+                let mut checks = 0;
+                let result = copy_oriented(
+                    &bitmap,
+                    w,
+                    h,
+                    tag,
+                    &mut output,
+                    &mut || {
+                        checks += 1;
+                        checks == stop
+                    },
+                    &mut |_, _| panic!("cancelled before the first strip"),
+                );
+                assert_eq!(result.unwrap_err().code(), E_ABORT);
+                assert_eq!(output.is_empty(), stop == 1);
+                assert!(output.len() < input.len());
+            }
+        }
+        for tag in 2..=4 {
+            let decoded = std::cell::Cell::new(false);
+            let mut checks = 0;
+            let result = copy_oriented(
+                &bitmap,
+                w,
+                h,
+                tag,
+                &mut output,
+                &mut || {
+                    if decoded.get() {
+                        checks += 1;
+                    }
+                    checks == 2
+                },
+                &mut |rows, _| decoded.set(rows == h),
+            );
+            assert_eq!(result.unwrap_err().code(), E_ABORT);
+        }
     }
 
     #[test]

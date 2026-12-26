@@ -18,13 +18,20 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let res = out.join("noir.res");
     let version = env!("CARGO_PKG_VERSION");
+    // Windows numeric version fields cannot contain a SemVer prerelease.
+    let numeric = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
     let rc = out.join("noir.rc");
     let template = std::fs::read_to_string("assets/noir.rc").unwrap();
     std::fs::write(
         &rc,
         template
             .replace("@VERSION@", version)
-            .replace("@NUMERIC@", &format!("{},0", version.replace('.', ","))),
+            .replace("@NUMERIC@", &numeric),
     )
     .unwrap();
     let compiler = env::var_os("RC")

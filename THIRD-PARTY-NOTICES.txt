@@ -20,14 +20,14 @@ https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features
 
 Embedded camera data and processing resources
 
-The camera table uses selected Sony D65 matrices from RAWmakase and measured
-model-specific exposure offsets from FlashRaw. The RAWmakase MIT notice is
+The camera table uses selected Sony and Fujifilm D65 matrices from RAWmakase
+and model-specific exposure offsets from FlashRaw. The RAWmakase MIT notice is
 included below. The FlashRaw MIT notice also covers its exposure data and
 Bayer and X-Trans demosaicing coefficient tables. No camera profile files or
 sample photographs are included. See docs/licenses.md for data provenance.
 
 ==============================================================================
-RAWmakase | selected Sony color matrices
+RAWmakase | selected Sony and Fujifilm color matrices
 https://github.com/pch/rawmakase/blob/e1d25dd156dd1a9e31dc4ab7ac05b962af725b19/data/raw-matrices.toml
 
 MIT License

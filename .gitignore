@@ -8,5 +8,6 @@ Thumbs.db
 Desktop.ini
 *.[Aa][Rr][Ww]
 *.[Dd][Nn][Gg]
+*.[Rr][Aa][Ff]
 __pycache__/
 *.pyc

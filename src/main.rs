@@ -2,9 +2,19 @@
 
 mod app;
 mod decode;
+mod detail;
+mod explorer;
 mod frame;
+mod gif;
+mod histogram;
+mod inspector;
 mod lang;
 mod loader;
+mod photo;
+mod playback;
+#[cfg(feature = "window-tests")]
+mod probe;
+mod raf;
 mod raw;
 mod render;
 mod ui;
